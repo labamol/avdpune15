@@ -1,18 +1,99 @@
 # Candidate Eligibility Workflow
 
-A local-first Python application for processing candidate registration workbooks and evaluating eligibility using a deterministic rule engine.
+A transparent, local-first decision support platform for evaluating candidate registration eligibility from Excel data.
 
-## Overview
+## Executive Summary
 
-This project ingests an Excel workbook, validates the required fields, stores candidate records in SQLite, evaluates eligibility against a rule set, and presents the results through a Streamlit dashboard.
+This project was designed to solve a practical operational challenge: processing candidate registration information quickly, consistently, and transparently while reducing manual review effort. It ingests registration data from an Excel workbook, validates required fields, applies business rules, and produces a clear eligibility outcome.
 
-The application is intentionally rule-driven and auditable:
-- valid records are marked as eligible or ineligible
-- ineligible cases include a clear reason
-- manual review outcomes are surfaced separately
-- the workbook import and evaluation logic remain deterministic
+The solution combines a simple user interface with a rule-based decision engine, so the final conclusions remain explainable, auditable, and easy to review by operations teams.
 
-## Tech Stack
+## Why this project matters
+
+In many candidate onboarding or admissions workflows, teams still rely on spreadsheets and manual decisions. That creates:
+
+- inconsistent evaluation outcomes
+- slow turnaround time
+- weak auditability
+- unclear reasons for rejection or review
+
+This application addresses that by turning the process into a structured, explainable, and traceable workflow.
+
+## Key capabilities
+
+- Excel workbook upload and validation
+- schema-level verification for required columns
+- candidate-level eligibility evaluation
+- ineligible outcome with clear business reason
+- manual review tracking for ambiguous cases
+- local SQLite persistence for auditability
+- analyst view for searching and reviewing outcomes
+- dashboard summary for operational visibility
+
+## Business value
+
+The platform helps teams:
+
+- reduce decision-making delays
+- standardize candidate screening
+- ensure every outcome is explainable
+- support operational review and audit needs
+- enable a future-ready foundation for more automation
+
+## Solution architecture
+
+The project is intentionally simple and effective:
+
+- Data ingestion: Excel file upload
+- Validation: required column and field checks
+- Business evaluation: deterministic rule engine
+- Persistence: SQLite database
+- Reporting: Streamlit dashboard and analyst interface
+- Governance: audit trail and decision history
+
+## Workflow overview
+
+1. A candidate registration workbook is uploaded.
+2. The file is validated for required fields and sheet structure.
+3. Each record is normalized and evaluated.
+4. The system stores the candidate record and the automated decision.
+5. The analyst can search by candidate or application ID.
+6. Outcomes are displayed as eligible, ineligible, or manual review.
+
+## Outcome model
+
+The workflow classifies candidates into three result states:
+
+- Eligible: all required checks pass
+- Ineligible: one or more business criteria fail
+- Manual review: case requires human review or remains ambiguous
+
+This structure keeps decision-making both clear and controlled.
+
+## Rule logic
+
+The engine evaluates conditions such as:
+
+- prerequisite not completed
+- identity document missing
+- payment not received
+- duplicate registration flag
+- registration date after deadline
+
+The design deliberately keeps the decision engine authoritative and explainable rather than relying on opaque AI-based classification.
+
+## User experience
+
+The interface is built with Streamlit to provide a simple and approachable experience for both technical and non-technical users.
+
+It supports:
+
+- upload of registration workbooks
+- dashboard summaries
+- analyst search and review
+- transparent outcome explanations
+
+## Technical stack
 
 - Python 3.11+
 - Streamlit
@@ -21,36 +102,38 @@ The application is intentionally rule-driven and auditable:
 - SQLite
 - pytest
 
-## Project Structure
+## Project structure
 
-- `src/app/` - application code
-- `db/` - SQLite database and schema
-- `tests/` - automated validation tests
-- `specs/` - project specification and planning docs
-- `requirements.txt` - Python dependencies
+- `src/app/` - application logic and UI
+- `src/app/services/` - validation and rule evaluation logic
+- `src/app/ui/` - analyst and reviewer views
+- `db/` - database schema and persisted data
+- `tests/` - regression and validation coverage
+- `specs/` - planning and requirements documentation
+- `requirements.txt` - dependencies
 
-## Setup
+## Local setup
 
-1. Create and activate a virtual environment:
+1. Create a virtual environment:
 
    ```bash
    python -m venv .venv
    .\.venv\Scripts\activate
    ```
 
-2. Install dependencies:
+2. Install project dependencies:
 
    ```bash
    pip install -r requirements.txt
    ```
 
-3. Install the project in editable mode:
+3. Install the package in editable mode:
 
    ```bash
    pip install -e .
    ```
 
-## Run the app
+## Run the application
 
 From the project root:
 
@@ -60,7 +143,7 @@ From the project root:
 
 Then open the Streamlit URL shown in the terminal.
 
-## Workbook input
+## Input workbook format
 
 The app expects a workbook with the sheet name `Candidate_Data` and these columns:
 
@@ -75,24 +158,41 @@ The app expects a workbook with the sheet name `Candidate_Data` and these column
 - Payment Status
 - Duplicate Registration
 
-## Validation and rules
+## Test execution
 
-The workflow currently evaluates records using deterministic eligibility checks such as:
-- prerequisite completion
-- identity document presence
-- payment status
-- duplicate flag
-- registration date vs deadline
-
-Eligible records are shown without a reason field in the analyst view. Ineligible and manual-review records display the rule-based explanation.
-
-## Testing
-
-Run the test suite with:
+Run the project test suite with:
 
 ```bash
 .\.venv\Scripts\pytest.exe -q
 ```
+
+## Example usage scenarios
+
+- A registration team uploads a batch of applications.
+- The app evaluates each record automatically.
+- Ineligible candidates are identified with reasons.
+- Manual-review records are flagged for intervention.
+- Analysts can inspect and explain each result quickly.
+
+## Project goals
+
+This project was built to demonstrate that operational decision support can be:
+
+- fast
+- explainable
+- auditable
+- scalable over time
+- easy to understand by non-technical stakeholders
+
+## Future roadmap
+
+Potential future improvements include:
+
+- role-based reviewer workflows
+- richer analytics dashboards
+- export of evaluation summaries
+- expanded rule configuration without changing the application core
+- optional workflow orchestration for more advanced operational automation
 
 ## Git
 
@@ -102,8 +202,13 @@ Create a feature branch from main:
 git checkout -b feature/your-branch-name
 ```
 
-Then push it to GitHub:
+Push the branch to GitHub:
 
 ```bash
 git push -u origin feature/your-branch-name
 ```
+
+## Final note
+
+This project is a working example of how a structured, rule-based intake and evaluation workflow can modernize a repetitive manual process while staying clear, fair, and easy to explain to both technical and non-technical stakeholders.
+
