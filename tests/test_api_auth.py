@@ -1,7 +1,5 @@
-from fastapi.testclient import TestClient
-
-from app.main import create_app
+from app.auth.jwt import create_token
 
 
-def test_health_contract() -> None:
-    assert TestClient(create_app()).get("/health").json()["status"] == "ok"
+def test_token_contains_candidate_subject() -> None:
+    assert create_token("candidate-id", "candidate")

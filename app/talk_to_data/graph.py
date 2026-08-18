@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from langgraph.graph import END, START, StateGraph
+from langchain_core.messages import HumanMessage, SystemMessage
 
+from app.talk_to_data.llm_client import get_chat_model
 from app.talk_to_data.prompts import SYSTEM_PROMPT
 
 
@@ -17,11 +19,23 @@ def synthesize(state: dict) -> dict:
     context = state.get("context", {})
     if not context:
         return {"answer": "I don't have that information.", "system_prompt": SYSTEM_PROMPT}
-    return {"answer": state.get("answer", str(context)), "system_prompt": SYSTEM_PROMPT}
+    model = state.get("model")
+    if model is None:
+        try:
+            model = get_chat_model()
+        except RuntimeError:
+            return {"answer": "I don't have that information.", "system_prompt": SYSTEM_PROMPT}
+    question = state.get("question", "Summarize the available data.")
+    prompt = [SystemMessage(SYSTEM_PROMPT), HumanMessage(content=f"Question: {question}\nApproved context: {context}")]
+    response = model.invoke(prompt)
+    return {"answer": str(response.content), "system_prompt": SYSTEM_PROMPT}
 
 
 def guardrail(state: dict) -> dict:
-    return {"answer": state["answer"]}
+    answer = state.get("answer", "")
+    if not answer.strip():
+        answer = "I don't have that information."
+    return {"answer": answer}
 
 
 def build_talk_graph():

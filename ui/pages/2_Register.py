@@ -1,10 +1,8 @@
-import os
-import requests
 import streamlit as st
 
 from ui.components.badges import decision_banner, reason_code_badge
+from ui.http_client import request
 
-api = os.getenv("API_BASE_URL", "http://127.0.0.1:8000")
 if st.session_state.get("role") != "candidate":
     st.warning("Please sign in as a candidate.")
     st.stop()
@@ -15,7 +13,7 @@ with st.form("registration"):
     waiver = st.text_input("Waiver code", disabled=True, help="New candidates do not receive waiver codes.")
     submitted = st.form_submit_button("Submit registration")
 if submitted:
-    response = requests.post(f"{api}/registrations", headers=headers, json={"requested_level": level, "waiver_code": waiver or None})
+    response = request("POST", "/registrations", token=st.session_state["access_token"], json={"requested_level": level, "waiver_code": waiver or None})
     if response.ok:
         result = response.json()
         st.markdown(decision_banner(result), unsafe_allow_html=True)

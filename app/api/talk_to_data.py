@@ -36,7 +36,7 @@ def ask(request: AskRequest, _: dict = Depends(require_role("staff"))):
         if request.candidate_focus_id:
             context["candidate"] = get_candidate(connection, request.candidate_focus_id)
             context["decision"] = get_decision(connection, request.candidate_focus_id)
-        graph_result = talk_to_data_graph.invoke({"context": context})
+        graph_result = talk_to_data_graph.invoke({"question": request.question, "context": context})
         answer = graph_result["answer"]
         append_message(connection, session_id, "assistant", answer, request.candidate_focus_id)
         return {"answer": answer, "session_id": session_id, "context_used": list(context.keys())}

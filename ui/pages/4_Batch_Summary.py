@@ -1,16 +1,13 @@
-import os
 import pandas as pd
-import requests
 import streamlit as st
 
-api = os.getenv("API_BASE_URL", "http://127.0.0.1:8000")
+from ui.http_client import request
 if st.session_state.get("role") != "staff":
     st.warning("Please sign in as staff.")
     st.stop()
-headers = {"Authorization": f"Bearer {st.session_state['access_token']}"}
 st.title("Batch & Summary")
 if st.button("Run Batch"):
-    response = requests.post(f"{api}/batch/run", headers=headers)
+    response = request("POST", "/batch/run", token=st.session_state["access_token"])
     if response.ok:
         st.session_state["batch"] = response.json()
     else:
