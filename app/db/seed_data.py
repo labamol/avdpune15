@@ -1,0 +1,63 @@
+from __future__ import annotations
+
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from openpyxl import load_workbook
+
+from app.db.connection import connect
+from app.db.schema import initialize_schema
+
+
+def seed_workbook(connection: sqlite3.Connection, workbook_path: str | Path) -> None:
+    workbook = load_workbook(workbook_path, read_only=True, data_only=True)
+    now = datetime.now(timezone.utc).isoformat()
+    for sheet_name, table_name, columns in (
+        ("Candidates", "candidates", ("candidate_id", "name", "country", "degree_or_experience")),
+        ("Attempt History", "attempt_history", ("candidate_id", "level", "exam_date", "result")),
+        ("Registration Requests", "registration_requests", ("candidate_id", "requested_level", "exam_window", "registration_timestamp", "waiver_codes")),
+    ):
+        worksheet = workbook[sheet_name]
+        headers = next(worksheet.iter_rows(values_only=True))
+        for row in worksheet.iter_rows(min_row=2, values_only=True):
+            record = dict(zip(headers, row))
+            if table_name == "candidates":
+                connection.execute(
+                    """INSERT OR IGNORE INTO candidates(candidate_id, name, country, degree_or_experience, email, password_hash, source, created_at)
+                       VALUES (?, ?, ?, ?, NULL, NULL, 'dataset', ?)""",
+                    (record["candidate_id"], record["name"], record["country"], record["degree_or_experience"], now),
+                )
+            elif table_name == "attempt_history":
+                connection.execute(
+                    """INSERT OR IGNORE INTO attempt_history(candidate_id, level, exam_date, result)
+                       SELECT ?, ?, ?, ? WHERE NOT EXISTS (
+                         SELECT 1 FROM attempt_history WHERE candidate_id = ? AND level = ? AND exam_date = ? AND result = ?
+                       )""",
+                    (record["candidate_id"], record["level"], record["exam_date"], record["result"],
+                     record["candidate_id"], record["level"], record["exam_date"], record["result"]),
+                )
+            else:
+                request_id = f"dataset-{record['candidate_id']}"
+                connection.execute(
+                    """INSERT OR IGNORE INTO registration_requests(request_id, candidate_id, requested_level, exam_window, registration_timestamp, waiver_codes, source)
+                       VALUES (?, ?, ?, ?, ?, ?, 'dataset')""",
+                    (request_id, record["candidate_id"], record["requested_level"], record["exam_window"],
+                     record["registration_timestamp"], record["waiver_codes"]),
+                )
+    connection.commit()
+
+
+def main() -> None:
+    root = Path(__file__).resolve().parents[2]
+    database = root / "data" / "cfa_registration.db"
+    workbook = root.parent / "docs" / "CFA_Live_Exercise_Registration_Dataset (1).xlsx"
+    connection = connect(database)
+    initialize_schema(connection)
+    seed_workbook(connection, workbook)
+    print(f"Seeded {database}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,4 @@
+.decision-banner { padding: .75rem 1rem; border-radius: .5rem; font-weight: 600; }
+.decision-banner--eligible { background: #e6f4ea; color: #1e7e34; border: 1px solid #1e7e34; }
+.decision-banner--ineligible { background: #fdecea; color: #b3261e; border: 1px solid #b3261e; }
+.reason-badge { display: inline-block; padding: .15rem .6rem; margin: .15rem; border-radius: 999px; background: #eef1f6; font-size: .8rem; }
