@@ -29,8 +29,16 @@ def evaluate_eligibility(candidate: Candidate, attempts: list[Attempt], request:
     if len(same_level) >= 6:
         reasons.append(REASON_ATTEMPT_LIMIT)
     failed = [attempt.exam_date for attempt in same_level if attempt.result == "Fail"]
-    if failed and request.registration_timestamp < max(failed) + timedelta(days=180):
-        reasons.append(REASON_RETAKE)
+    if failed:
+        max_failed = max(failed)
+        req_time = request.registration_timestamp
+        if req_time.tzinfo is not None and max_failed.tzinfo is None:
+            req_time = req_time.astimezone().replace(tzinfo=None)
+        elif req_time.tzinfo is None and max_failed.tzinfo is not None:
+            max_failed = max_failed.astimezone().replace(tzinfo=None)
+        if req_time < max_failed + timedelta(days=180):
+            reasons.append(REASON_RETAKE)
+
     if reasons:
         return DecisionResult(decision=Decision.INELIGIBLE, reason_codes=reasons, assumptions_applied=assumptions,
                               fee_tier=FeeTier.NOT_APPLICABLE, base_fee=0, final_fee=0)

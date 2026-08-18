@@ -11,8 +11,9 @@ from app.db import candidates_repo
 def create_candidate(connection, request: SignupRequest) -> Candidate:
     if candidates_repo.ui_name_country_exists(connection, request.name, request.country):
         raise ValueError("A new candidate with this name and country already exists")
+    candidate_id = candidates_repo.get_next_candidate_id(connection)
     candidate = Candidate(
-        candidate_id=f"UI-{uuid.uuid4().hex[:12].upper()}",
+        candidate_id=candidate_id,
         name=request.name,
         country=request.country,
         degree_or_experience=request.degree_or_experience,

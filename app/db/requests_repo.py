@@ -16,6 +16,7 @@ def all_dataset_requests(connection: sqlite3.Connection) -> list[sqlite3.Row]:
 
 
 def create_request(connection: sqlite3.Connection, request: dict[str, str]) -> None:
+    connection.execute("DELETE FROM registration_requests WHERE candidate_id = ?", (request["candidate_id"],))
     connection.execute(
         """INSERT INTO registration_requests(request_id, candidate_id, requested_level, exam_window, registration_timestamp, waiver_codes, source)
            VALUES (?, ?, ?, ?, ?, ?, ?)""",

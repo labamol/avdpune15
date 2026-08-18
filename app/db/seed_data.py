@@ -15,6 +15,13 @@ from app.db.schema import initialize_schema
 def seed_workbook(connection: sqlite3.Connection, workbook_path: str | Path) -> None:
     workbook = load_workbook(workbook_path, read_only=True, data_only=True)
     now = datetime.now(timezone.utc).isoformat()
+    # Clear existing dataset records to ensure exact sync with excel
+    connection.execute("DELETE FROM decisions_audit")
+    connection.execute("DELETE FROM batch_runs")
+    connection.execute("DELETE FROM talk_to_data_messages")
+    connection.execute("DELETE FROM registration_requests")
+    connection.execute("DELETE FROM attempt_history")
+    connection.execute("DELETE FROM candidates WHERE source = 'dataset'")
     for sheet_name, table_name, columns in (
         ("Candidates", "candidates", ("candidate_id", "name", "country", "degree_or_experience")),
         ("Attempt History", "attempt_history", ("candidate_id", "level", "exam_date", "result")),
@@ -42,10 +49,10 @@ def seed_workbook(connection: sqlite3.Connection, workbook_path: str | Path) -> 
             else:
                 request_id = f"dataset-{record['candidate_id']}"
                 connection.execute(
-                    """INSERT OR IGNORE INTO registration_requests(request_id, candidate_id, requested_level, exam_window, registration_timestamp, waiver_codes, source)
+                    """INSERT OR REPLACE INTO registration_requests(request_id, candidate_id, requested_level, exam_window, registration_timestamp, waiver_codes, source)
                        VALUES (?, ?, ?, ?, ?, ?, 'dataset')""",
                     (request_id, record["candidate_id"], record["requested_level"], record["exam_window"],
-                     record["registration_timestamp"], record["waiver_codes"]),
+                     str(record["registration_timestamp"]), record["waiver_codes"]),
                 )
     connection.commit()
 
@@ -62,15 +69,30 @@ def seed_staff(connection: sqlite3.Connection) -> None:
     connection.commit()
 
 
+def find_workbook(root: Path) -> Path | None:
+    candidates = [
+        root.parent / "Data" / "CFA_Live_Exercise_Registration_Dataset (1).xlsx",
+        root.parent / "docs" / "CFA_Live_Exercise_Registration_Dataset (1).xlsx",
+        root / "docs" / "CFA_Live_Exercise_Registration_Dataset (1).xlsx",
+        root / "Data" / "CFA_Live_Exercise_Registration_Dataset (1).xlsx",
+    ]
+    for p in candidates:
+        if p.exists():
+            return p
+    return candidates[0]
+
+
 def main() -> None:
     root = Path(__file__).resolve().parents[2]
     database = root / "data" / "cfa_registration.db"
-    workbook = root.parent / "docs" / "CFA_Live_Exercise_Registration_Dataset (1).xlsx"
+    workbook = find_workbook(root)
     connection = connect(database)
     initialize_schema(connection)
-    seed_workbook(connection, workbook)
+    if workbook and workbook.exists():
+        seed_workbook(connection, workbook)
     seed_staff(connection)
     print(f"Seeded {database}")
+
 
 
 if __name__ == "__main__":

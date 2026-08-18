@@ -10,10 +10,13 @@ def apply_fee(result: DecisionResult, request: RegistrationRequest, existing_can
     if result.decision != Decision.ELIGIBLE:
         return result
     timestamp = request.registration_timestamp
+    if timestamp.tzinfo is not None:
+        timestamp = timestamp.astimezone().replace(tzinfo=None)
     early = datetime(2026, 7, 15, 23, 59, 59)
     standard = datetime(2026, 9, 15, 23, 59, 59)
     late = datetime(2026, 10, 15, 23, 59, 59)
     if timestamp <= early:
+
         base, tier = Decimal("900.00"), FeeTier.EARLY
     elif timestamp <= standard:
         base, tier = Decimal("1200.00"), FeeTier.STANDARD

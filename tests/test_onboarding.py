@@ -5,7 +5,7 @@ from app.core.schemas import SignupRequest
 def test_create_candidate_and_reject_duplicate(connection) -> None:
     request = SignupRequest(name="Ada", country="India", degree_or_experience=True, email="ada@example.com", password="password123")
     candidate = create_candidate(connection, request)
-    assert candidate.candidate_id.startswith("UI-")
+    assert candidate.candidate_id.startswith("C") and candidate.candidate_id[1:].isdigit()
     try:
         create_candidate(connection, request)
     except ValueError:

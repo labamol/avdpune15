@@ -6,29 +6,44 @@ import streamlit as st
 # Streamlit runs page scripts from ui/pages, so add the repository root for shared imports.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from ui.components.badges import decision_banner, reason_code_badge
+from ui.components.candidate_view import render_candidate_dashboard
+from ui.components.enterprise_theme import apply_enterprise_theme
 from ui.http_client import request
 
-if st.session_state.get("role") != "candidate":
-    st.warning("Please sign in as a candidate.")
+apply_enterprise_theme("Exam Registration")
+
+# If candidate is already logged in, render registration dashboard directly
+if st.session_state.get("role") == "candidate" and st.session_state.get("access_token"):
+    render_candidate_dashboard(st.session_state["access_token"])
     st.stop()
-headers = {"Authorization": f"Bearer {st.session_state['access_token']}"}
-st.title("Register for an Exam")
-with st.form("registration"):
-    level = st.selectbox("Exam level", ["Level I", "Level II", "Level III"])
-    waiver = st.text_input("Waiver code", disabled=True, help="New candidates do not receive waiver codes.")
-    submitted = st.form_submit_button("Submit registration")
-if submitted:
-    response = request("POST", "/registrations", token=st.session_state["access_token"], json={"requested_level": level, "waiver_code": waiver or None})
-    if response.ok:
-        result = response.json()
-        st.markdown(decision_banner(result), unsafe_allow_html=True)
-        for code in result["reason_codes"]:
-            st.markdown(reason_code_badge(code), unsafe_allow_html=True)
-        if result["decision"] == "eligible":
-            st.metric("Final fee", f"${result['final_fee']:.2f}")
+
+# If not signed in yet, directly present the Create New Candidate Account onboarding form
+st.title("CFA Exam Registration")
+st.caption("Create a new candidate account to register for the upcoming November 2026 CFA Exam window.")
+
+with st.form("new_candidate_registration_form"):
+    new_name = st.text_input("Full Name", placeholder="e.g. Jane Doe")
+    new_country = st.text_input("Country", placeholder="e.g. United Kingdom")
+    new_degree = st.radio(
+        "Completed bachelor's degree or equivalent professional experience",
+        [True, False],
+        format_func=lambda value: "Yes (Meets Level I prerequisite)" if value else "No (Requires degree or equivalent)"
+    )
+    submit_sign = st.form_submit_button("Create Account & Continue to Registration")
+
+if submit_sign:
+    if not new_name.strip():
+        st.error("Please enter your full name.")
+    elif not new_country.strip():
+        st.error("Please enter your country.")
     else:
-        st.error(response.text)
-if st.button("Start over"):
-    for key in ("last_result",):
-        st.session_state.pop(key, None)
+        resp = request("POST", "/auth/signup", json={"name": new_name.strip(), "country": new_country.strip(), "degree_or_experience": new_degree})
+        if resp.ok:
+            data = resp.json()
+            st.session_state.update(data)
+            st.success(f"Candidate account created successfully! Your Candidate ID is {data.get('candidate_id')}.")
+            st.rerun()
+        else:
+            st.error(f"Sign up error: {resp.text}")
+
+st.info("Already have a Candidate ID? Click 'Login' in the navigation bar above to sign in directly.")
