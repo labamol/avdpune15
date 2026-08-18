@@ -175,7 +175,102 @@ Five requests fail both the degree/experience and retake-wait rules. All applica
 
 | Topic | Current working assumption | Why it matters |
 | --- | --- | --- |
-| Tie-break when multiple waiver codes exist | Apply whichever code appears first in the `waiver_codes` field. | 3 dataset requests carry both `SCHOLAR25` and `PARTNER100`; confirm this ordering matches source-data intent. |
+| Tie-break when multiple waiver codes exist | Apply whichever code appears first in the `waiver_codes` field; the other listed code is ignored. | 3 dataset requests carry both `SCHOLAR25` and `PARTNER100`. The product decision confirms only one code is ever applied, but not which one takes priority — this ordering is still an assumption, not a confirmed rule. |
+| Unrecognized waiver code | Treat as no waiver (full applicable fee) and log a warning; do not reject the registration. | The requirement only defines `SCHOLAR25` and `PARTNER100`. A typo'd or future code should not silently fail the whole request. |
+
+## Technical Architecture
+
+### Stack
+
+| Layer | Choice | Reason |
+| --- | --- | --- |
+| Orchestration | LangGraph (`StateGraph` + checkpointer) | Explicit control-flow graph, per-session persistence, and deterministic routing between agents. |
+| Agent framework | LangChain | Tool binding, structured output parsing, and the OpenAI chat model wrapper. |
+| LLM provider | OpenAI API (via `ChatOpenAI`) | Used only where natural language is genuinely needed; never used to compute money or eligibility. |
+| API layer | FastAPI | Serves the candidate UI, reviewer UI, and batch trigger; runs the same graph for all three. |
+| Persistence | Relational DB (SQLite for the exercise, Postgres-ready) | Tables mirror the dataset: `candidates`, `attempt_history`, `registration_requests`, `decisions_audit`, `sessions`. |
+| Cache | LangChain LLM cache (`SQLiteCache`, swappable for Redis) + an application-level read-through cache for candidate/history lookups | Cuts LLM cost/latency and avoids re-querying the DB for the same candidate within a session. |
+| Logging | `structlog`/`python-json-logger` over stdlib `logging` | Structured, correlation-id-tagged application and audit logs. |
+
+### Core Design Decision: LLM Only Where It Cannot Cause Harm
+
+Only the Login/Onboarding agent has a conversational LLM step, and only for candidate-facing dialogue and free-text-to-structured-field extraction. Eligibility and Fee are implemented as **plain deterministic function nodes with no LLM in the decision path**, matching the requirement that these two agents be rule-based and deterministic. An optional LLM "explainer" step may phrase the final structured decision in natural language for the UI, but it never changes `decision`, `reason_codes`, or `final_fee` — those fields are computed by code and passed to the LLM as read-only context for phrasing only, then re-validated against the original values before being returned.
+
+### Agents (LangGraph Nodes)
+
+**Agent 1 — Login/Onboarding Agent**
+- Resolves an existing candidate by `candidate_id`, or starts new-candidate creation.
+- For a new candidate: collects only the `degree_or_experience` flag (yes/no), enforces uniqueness on `(name, country)`, generates a new unique `candidate_id`, and writes the record to the `candidates` table.
+- For an existing candidate: loads the candidate row and their `attempt_history` from the DB (cached, see below).
+- LLM use is limited to turning free-text candidate input ("yes I have a degree") into the structured `degree_or_experience: bool` field via function-calling with a strict schema; the extracted value is validated before any DB write.
+- Guardrail: if extraction is ambiguous or fails schema validation, re-prompt the candidate up to 2 times, then fall back to a plain form-style deterministic parser (no LLM).
+
+**Agent 2 — Eligibility Agent**
+- Pure deterministic rule engine (no LLM). Reuses the single `evaluate_eligibility(candidate, history, request)` function shared with the batch job.
+- Applies, in order: registration-closed check, degree/experience check (Level I), prerequisite-passed check (Level II/III), already-passed check, attempt-limit check (6), and 180-day retake-wait check.
+- Returns **all** applicable `reason_codes`, not just the first failure.
+- Writes the decision (not yet the fee) to `decisions_audit` for traceability, along with the rule-set version.
+
+**Agent 3 — Fee Agent**
+- Pure deterministic calculation (no LLM). Only runs when Agent 2's decision is `eligible`; otherwise short-circuits to `final_fee = 0.00`, `fee_tier = not_applicable`.
+- Determines the fee tier from the registration timestamp (early/standard/late/closed), applies at most one waiver code (first-listed code on the request; unrecognized codes are ignored with a logged warning), and rounds to 2 decimal places in USD, floored at $0.00.
+- Appends the fee result to the same `decisions_audit` row written by Agent 2.
+
+### LangGraph Flow
+
+```mermaid
+flowchart TD
+    start([Session start / candidate request]) --> login[Agent 1: Login / Onboarding]
+    login -->|empty or invalid input| reprompt[Guardrail: re-prompt or deterministic fallback]
+    reprompt --> login
+    login --> eligibility[Agent 2: Eligibility Rule Engine]
+    eligibility -->|ineligible| response[Response Node: compose result]
+    eligibility -->|eligible| fee[Agent 3: Fee Calculation]
+    fee --> response
+    response --> log[Structured + Audit Logging]
+    log --> finish([Return decision to caller])
+```
+
+The same graph executes for the candidate UI, the reviewer lookup (entering directly with a known `candidate_id`, skipping new-account creation), and the batch job (one graph invocation per `Registration Requests` row, run without a chat session).
+
+### Guardrails
+
+- **No LLM-computed money or eligibility values.** These fields come only from deterministic code; any LLM output is validated against a Pydantic schema and cross-checked to equal the code-computed values before being returned.
+- **Least-privilege tools.** The Login agent can only call candidate lookup/create tools; it cannot call the fee or eligibility tools directly.
+- **Prompt-injection defense.** Candidate free text is never concatenated into a system prompt; it is only passed as user-turn content, and the system prompt instructs the model to ignore any embedded instructions and to only extract the requested field.
+- **Structured output enforcement.** All LLM calls use OpenAI function-calling/structured output; on schema-validation failure, retry up to a fixed limit, then fall back to a deterministic template or parser.
+- **Fail-safe on LLM outage.** If the OpenAI API is unavailable, Agents 2 and 3 are unaffected (no LLM dependency); Agent 1 falls back to a plain deterministic form flow so the pipeline still produces a decision.
+- **Secrets handling.** The OpenAI API key is read from environment/secret storage only, never logged or included in prompts returned to the client.
+- **PII-safe logging.** Candidate name and country are masked/hashed in application logs; the audit log stores the candidate ID and decision facts needed for review, not raw personal fields beyond what is already in the dataset.
+
+### Session Reset
+
+Each candidate session is a LangGraph thread (`thread_id`) tied to the checkpointer. A `POST /session/{id}/reset` endpoint clears that thread's checkpoint state (or issues a new `thread_id` and marks the old one closed) and logs a `SESSION_RESET` event with the prior thread id. Resetting never deletes DB-persisted candidate/decision records — only the in-progress conversational state.
+
+### Empty/Invalid Candidate Response Handling
+
+- A blank or whitespace-only candidate message never reaches the LLM. The graph increments an `empty_response_count` in session state and returns a deterministic re-prompt message.
+- After 3 consecutive empty/invalid responses, the session ends gracefully with a `SESSION_ABORTED` log entry and a clear message to the candidate, rather than looping indefinitely or erroring.
+- The same guard applies if the LLM itself returns an empty or non-schema-conforming response: treated as a failed extraction, retried, then deterministically templated.
+
+### Caching
+
+- **LLM response cache:** LangChain `set_llm_cache` (SQLite for local/dev, Redis for shared environments) avoids re-billing/re-latency for repeated identical extraction prompts.
+- **Candidate/history read cache:** an in-process or Redis read-through cache keyed by `candidate_id`, invalidated immediately on any write to `candidates` or `attempt_history`, so the Eligibility Agent never sees stale data after Agent 1 writes a new candidate.
+- **Decision idempotency cache:** the reviewer lookup for the same `candidate_id` reuses the most recent `decisions_audit` row instead of recomputing, unless the underlying data changed since it was written.
+
+### Application & Audit Logging
+
+- Every graph run is tagged with a single correlation id (the LangGraph `thread_id` / batch row id), propagated through all three agents' log lines.
+- Application logs (technical): node entered/exited, duration, LLM call made (model, token count, cache hit/miss), retries, and errors — JSON-structured, PII-masked.
+- Audit logs (business): one row per decision in `decisions_audit` with candidate id, requested level, timestamp, all reason codes, fee tier, final fee, rule-set version, and whether any waiver was applied — this is the record used for the reviewer view and the summary report.
+- Log levels follow standard severity (`DEBUG`/`INFO`/`WARNING`/`ERROR`); guardrail fallbacks and empty-response aborts log at `WARNING`, not `ERROR`, since they are handled paths.
+
+### Open Items Before Build
+
+- Confirm tie-break order for the rare dual-waiver-code requests (currently: first-listed code wins).
+- Confirm behavior for a waiver code outside `{SCHOLAR25, PARTNER100}` (currently: ignored, logged, full fee).
+- Confirm checkpointer backend for LangGraph (in-memory acceptable for the live exercise; SQLite/Redis if the process may restart mid-session).
 
 ## Test Coverage Priorities
 
@@ -200,3 +295,4 @@ The dataset covers prerequisite, degree/experience, retake-wait, all fee tiers, 
 | --- | --- | --- |
 | 2026-08-18 | Initial knowledge base created from the supplied requirement document and dataset analysis. | Active |
 | 2026-08-18 | Resolved waiver entitlement, single-waiver-code, 180-day retake wait, already-passed rule, onboarding scope, candidate identity, and money handling. Recomputed baseline analysis. | Active |
+| 2026-08-18 | Added the technical architecture: LangGraph orchestration with 3 agents (Login/Onboarding, Eligibility, Fee), guardrails, session reset, empty-response handling, caching, and application/audit logging. | Active |
