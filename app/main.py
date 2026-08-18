@@ -4,7 +4,7 @@ import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.api.health import router as health_router
 from app.api.auth import router as auth_router
@@ -39,6 +39,10 @@ def create_app() -> FastAPI:
     @app.exception_handler(ValueError)
     async def value_error_handler(_: Request, exc: ValueError) -> JSONResponse:
         return JSONResponse(status_code=400, content={"error": {"code": "VALIDATION_ERROR", "message": str(exc)}})
+
+    @app.get("/", include_in_schema=False)
+    def dashboard_redirect() -> RedirectResponse:
+        return RedirectResponse(url="http://127.0.0.1:8501", status_code=307)
 
     app.include_router(health_router)
     app.include_router(auth_router)
