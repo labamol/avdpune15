@@ -19,7 +19,7 @@ Explicitly include tasks for:
 - bounded Talk to Data LangGraph/LangChain implementation with read-only whitelisted lookups, grounding guardrails, history/reset, and rate limiting;
 - pytest unit, API, security, graph-parity, no-LLM-regression, and mocked-OpenAI tests.
 
-Do not leave a knowledge-base requirement unrepresented. End with a coverage matrix mapping knowledge-base requirements to task IDs, and flag any true gap as a blocker.
+Cover every knowledge-base requirement applicable to the requested feature. For each knowledge-base requirement that is intentionally out of scope, state why it is not applicable rather than creating unrelated whole-application work. End with a coverage matrix mapping applicable requirements to task IDs and out-of-scope requirements to their rationale; flag any true gap as a blocker.
 
 Task-generation objective:
 $ARGUMENTS
