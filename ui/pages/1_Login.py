@@ -1,13 +1,18 @@
+import sys
+from pathlib import Path
+
 import streamlit as st
+
+# Streamlit runs page scripts from ui/pages, so add the repository root for shared imports.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from ui.http_client import request
 tab_login, tab_signup, tab_staff = st.tabs(["Log In", "Create Account", "Staff Login"])
 with tab_login:
     with st.form("login"):
-        email = st.text_input("Email")
-        password = st.text_input("Password", type="password")
+        candidate_id = st.text_input("Candidate ID")
         if st.form_submit_button("Log in"):
-            response = request("POST", "/auth/login", json={"email": email, "password": password})
+            response = request("POST", "/auth/login", json={"candidate_id": candidate_id})
             if response.ok:
                 st.session_state.update(response.json())
                 st.success("Signed in")

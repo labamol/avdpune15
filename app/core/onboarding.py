@@ -23,8 +23,8 @@ def create_candidate(connection, request: SignupRequest) -> Candidate:
         {
             **candidate.model_dump(),
             "degree_or_experience": "Yes" if candidate.degree_or_experience else "No",
-            "email": str(request.email),
-            "password_hash": hash_password(request.password),
+            "email": None,
+            "password_hash": None,
             "created_at": datetime.now(timezone.utc).isoformat(),
         },
     )

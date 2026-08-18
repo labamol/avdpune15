@@ -6,8 +6,8 @@ from app.auth.jwt import create_token
 from app.auth.security import verify_password
 from app.config import get_settings
 from app.core.onboarding import create_candidate
-from app.core.schemas import LoginRequest, SignupRequest
-from app.db.candidates_repo import get_candidate_by_email
+from app.core.schemas import CandidateLoginRequest, LoginRequest, SignupRequest
+from app.db.candidates_repo import get_candidate, get_candidate_by_email
 from app.db.connection import connect
 from app.db.schema import initialize_schema
 from app.db.staff_repo import get_staff_by_email
@@ -34,11 +34,11 @@ def signup(request: SignupRequest):
 
 
 @router.post("/login")
-def login(request: LoginRequest):
+def login(request: CandidateLoginRequest):
     connection = _connection()
     try:
-        candidate = get_candidate_by_email(connection, str(request.email))
-        if candidate is None or candidate["password_hash"] is None or not verify_password(request.password, candidate["password_hash"]):
+        candidate = get_candidate(connection, request.candidate_id)
+        if candidate is None:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
         return {"candidate_id": candidate["candidate_id"], "access_token": create_token(candidate["candidate_id"], "candidate"), "token_type": "bearer", "role": "candidate"}
     finally:

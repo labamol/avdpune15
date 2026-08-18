@@ -1,5 +1,11 @@
+import sys
+from pathlib import Path
+
 import pandas as pd
 import streamlit as st
+
+# Streamlit runs page scripts from ui/pages, so add the repository root for shared imports.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from ui.http_client import request
 if st.session_state.get("role") != "staff":

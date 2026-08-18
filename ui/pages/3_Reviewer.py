@@ -1,4 +1,10 @@
+import sys
+from pathlib import Path
+
 import streamlit as st
+
+# Streamlit runs page scripts from ui/pages, so add the repository root for shared imports.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from ui.components.badges import decision_banner, reason_code_badge
 from ui.http_client import request

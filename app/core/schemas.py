@@ -74,8 +74,10 @@ class SignupRequest(BaseModel):
     name: str = Field(min_length=1)
     country: str = Field(min_length=1)
     degree_or_experience: bool
-    email: EmailStr
-    password: str = Field(min_length=8)
+
+
+class CandidateLoginRequest(BaseModel):
+    candidate_id: str
 
 
 class LoginRequest(BaseModel):
