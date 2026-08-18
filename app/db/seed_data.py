@@ -52,8 +52,12 @@ def seed_workbook(connection: sqlite3.Connection, workbook_path: str | Path) -> 
 
 def seed_staff(connection: sqlite3.Connection) -> None:
     connection.execute(
+        "UPDATE staff_users SET email = ?, password_hash = ? WHERE email = ?",
+        ("reviewer", hash_password("reviewer"), "reviewer@example.com"),
+    )
+    connection.execute(
         "INSERT OR IGNORE INTO staff_users(email, password_hash, created_at) VALUES (?, ?, ?)",
-        ("reviewer@example.com", hash_password("reviewer-password"), datetime.now(timezone.utc).isoformat()),
+        ("reviewer", hash_password("reviewer"), datetime.now(timezone.utc).isoformat()),
     )
     connection.commit()
 

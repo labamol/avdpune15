@@ -15,8 +15,9 @@ class Settings:
 
 
 def get_settings() -> Settings:
+    default_database_path = Path(__file__).resolve().parents[1] / "data" / "cfa_registration.db"
     return Settings(
-        database_path=Path(os.getenv("DATABASE_PATH", "data/cfa_registration.db")),
+        database_path=Path(os.getenv("DATABASE_PATH", str(default_database_path))),
         jwt_secret=os.getenv("JWT_SECRET", "local-development-secret-must-be-at-least-32-bytes"),
         jwt_expiry_minutes=int(os.getenv("JWT_EXPIRY_MINUTES", "60")),
         app_timezone=os.getenv("APP_TIMEZONE", "UTC"),

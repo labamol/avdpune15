@@ -49,7 +49,7 @@ def login(request: CandidateLoginRequest):
 def staff_login(request: LoginRequest):
     connection = _connection()
     try:
-        staff = get_staff_by_email(connection, str(request.email))
+        staff = get_staff_by_email(connection, request.username)
         if staff is None or not verify_password(request.password, staff["password_hash"]):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
         return {"access_token": create_token(str(staff["id"]), "staff"), "token_type": "bearer", "role": "staff"}
