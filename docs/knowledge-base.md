@@ -17,7 +17,7 @@ The application must provide three capabilities that use the same eligibility an
 
 1. Batch processing for every registration request, including a decision, reason, fee, and aggregate summary.
 2. A candidate experience for account creation, login, registration submission, and an immediate result.
-3. A reviewer experience to find an existing candidate and inspect their decision.
+3. A reviewer experience to find an existing candidate, inspect their decision, and ask natural-language questions about the data (Talk to Data).
 
 Authentication should remain simple. Single sign-on, email verification, and password resets are out of scope.
 
@@ -28,11 +28,12 @@ Authentication should remain simple. Single sign-on, email verification, and pas
 | Candidate sign up | Create an account by supplying name, country, email/password, and the `degree_or_experience` flag only. | Candidate | Login / Sign Up |
 | Candidate login | Authenticate with email/password and receive a JWT. | Candidate | Login / Sign Up |
 | Registration submission | Choose an exam level and, if an existing dataset candidate, an optional waiver code. | Candidate | Registration |
-| Real-time decision | Immediate eligibility decision, reason codes, and fee, using the same logic as the batch run. | Candidate | Registration |
+| Real-time decision | Immediate eligibility decision, reason codes, and fee, using the same deterministic logic as the batch run. | Candidate | Registration |
 | Reviewer lookup | Find any existing dataset candidate and see their profile, history, and latest decision. | Reviewer/staff | Reviewer |
+| Talk to Data | Ask natural-language questions about a candidate or the whole dataset; LLM-powered, read-only, separate from the decision pipeline. | Reviewer/staff | Reviewer (Talk to Data tab) |
 | Batch processing run | Evaluate every row in the registration requests data and produce a summary. | Staff | Batch & Summary |
 | Decision summary report | Counts by decision category and total expected revenue. | Staff | Batch & Summary |
-| Session reset | Clear an in-progress conversational session without touching stored data. | Candidate/staff | Available from any authenticated screen |
+| Talk to Data session reset | Clear an in-progress Talk to Data conversation without touching stored candidate/decision data. | Reviewer/staff | Reviewer (Talk to Data tab) |
 | Audit trail | Every decision (batch, candidate, or reviewer-triggered) is recorded for later review. | System (backend only) | Not a screen; backs the Reviewer and Batch screens |
 
 ## Verified Business Rules
@@ -121,8 +122,7 @@ SQLite tables, created and versioned through Alembic raw-SQL migrations (no ORM 
 | `attempt_history` | `id` (INTEGER, PK autoincrement), `candidate_id` (FK), `level`, `exam_date`, `result` (`Pass`/`Fail`) | Loaded from the `Attempt History` sheet; also grows as an audit of any future attempts. |
 | `registration_requests` | `request_id` (PK), `candidate_id` (FK), `requested_level`, `exam_window`, `registration_timestamp`, `waiver_codes` (nullable), `source` (`dataset`/`ui`) | Seeded from the `Registration Requests` sheet for the batch run; UI-submitted registrations are appended with `source = 'ui'`. |
 | `decisions_audit` | `id` (PK autoincrement), `candidate_id` (FK), `request_id` (nullable FK), `requested_level`, `decision`, `reason_codes` (JSON array as TEXT), `fee_tier`, `base_fee`, `discount_amount`, `final_fee`, `rule_version`, `source` (`batch`/`candidate_ui`/`reviewer`), `created_at` | One row per evaluation; this is the record the Reviewer and Batch & Summary screens read from. |
-
-LangGraph's SQLite-backed checkpointer manages its own internal tables for conversational/session state; these are not hand-designed and are not part of the business schema above.
+| `talk_to_data_messages` | `id` (PK autoincrement), `session_id`, `candidate_focus_id` (nullable FK), `role` (`user`/`assistant`), `content`, `created_at` | Chat history for the LLM-powered Talk to Data reviewer feature only; entirely separate from, and read-only with respect to, the tables above. |
 
 SQLite is opened with `PRAGMA foreign_keys = ON` and `PRAGMA journal_mode = WAL` so foreign keys are enforced and concurrent reads do not block on writes.
 
@@ -213,16 +213,15 @@ Five requests fail both the degree/experience and retake-wait rules. All applica
 
 | Layer | Choice | Reason |
 | --- | --- | --- |
-| Language | Python | Single language across agents, API, UI, and batch job. |
-| Orchestration | LangGraph (`StateGraph` + SQLite-backed checkpointer) | Explicit control-flow graph; session/thread state survives a process restart. |
-| Agent framework | LangChain | Tool binding, structured output parsing, and the OpenAI chat model wrapper. |
-| LLM provider | OpenAI API (via `ChatOpenAI`) | Used only where natural language is genuinely needed; never used to compute money or eligibility. |
+| Language | Python | Single language across the API, UI, and batch job. |
 | API layer | FastAPI | The single entry point. Streamlit, the reviewer view, and the batch trigger all call FastAPI over HTTP, so every caller gets identical decisions. |
-| UI | Streamlit | Candidate registration flow and the reviewer lookup, as two views/pages of one app, calling FastAPI exclusively — no direct import of agent/service code. |
-| Persistence | SQLite, accessed via raw `sqlite3` + parameterized SQL (no ORM) | Tables mirror the dataset: `candidates`, `attempt_history`, `registration_requests`, `decisions_audit`, `sessions`/auth tables. Matches the explicit "SQL3" stack choice. |
+| UI | Streamlit | Candidate registration flow and the reviewer lookup, as views/pages of one app, calling FastAPI exclusively — no direct import of service code. |
+| Persistence | SQLite, accessed via raw `sqlite3` + parameterized SQL (no ORM) | Tables mirror the dataset: `candidates`, `attempt_history`, `registration_requests`, `decisions_audit`, plus `talk_to_data_messages`. Matches the explicit "SQL3" stack choice. |
 | Schema management | Alembic, with raw-SQL migrations (`op.execute(...)`) rather than ORM models | Gives versioned, repeatable schema changes without requiring SQLAlchemy models on top of raw `sqlite3`. |
 | Auth | JWT (stateless bearer tokens) + bcrypt-hashed passwords | Chosen over server-side sessions; no revocation/blacklist is implemented, which is an accepted tradeoff since auth is explicitly "not the focus". |
-| Cache | LangChain LLM cache (`SQLiteCache`) + an in-process read-through cache for candidate/history lookups | Cuts LLM cost/latency and avoids re-querying the DB for the same candidate within a session; kept SQLite-only to avoid adding Redis as new infrastructure. |
+| Decision pipeline | Plain deterministic Python (`app/core/`) | No LLM, no LangChain, no LangGraph anywhere in onboarding, eligibility, or fee logic. |
+| Talk to Data LLM layer | OpenAI API, called directly (LangChain optional, only here, for prompt templating) | The only place in the application that calls an LLM; entirely separate from, and read-only with respect to, the decision pipeline. |
+| Cache | In-process read-through cache for candidate/history lookups; a separate SQLite-backed LLM response cache scoped only to Talk to Data | Cuts DB round-trips for the decision pipeline and avoids re-billing/re-latency for repeated Talk to Data questions; kept SQLite-only to avoid adding Redis as new infrastructure. |
 | Dependency management | `requirements.txt` + a plain virtual environment | Simplest setup for the live build; no lockfile tool overhead. |
 | Logging | `structlog`/`python-json-logger` over stdlib `logging` | Structured, correlation-id-tagged application and audit logs. |
 
@@ -231,74 +230,65 @@ Five requests fail both the degree/experience and retake-wait rules. All applica
 | Decision | Choice | Note |
 | --- | --- | --- |
 | Database access | Raw `sqlite3` + parameterized SQL | No ORM; all queries are hand-written and parameterized to avoid SQL injection. |
-| Streamlit ↔ FastAPI | HTTP calls only | Streamlit never imports agent/service modules directly; it is purely an API client, same as the reviewer and batch callers. |
-| LangGraph persistence | SQLite-backed checkpointer | Conversational/session state for a candidate survives an API process restart. |
+| Streamlit ↔ FastAPI | HTTP calls only | Streamlit never imports service modules directly; it is purely an API client, same as the reviewer and batch callers. |
+| Decision pipeline scope | Zero LLM, zero agent framework | Onboarding, eligibility, and fee logic are plain deterministic functions; removed the earlier LangGraph/LangChain agent design entirely from this path. |
+| Talk to Data persistence | `talk_to_data_messages` SQLite table, keyed by `session_id` | Chat history survives an API process restart; scoped only to this feature, not shared with the decision pipeline. |
 | Authentication | JWT-based stateless tokens, bcrypt password hashing | Simple by design. Known tradeoff: without a server-side session table there is no true token revocation/logout; acceptable given auth is explicitly out of scope for rigor. |
 | Dependency management | `requirements.txt` + venv | No Poetry/uv; kept to the minimum needed to run the exercise. |
 | Schema management | Alembic | Applied as raw-SQL migrations against the hand-written schema, not ORM-model-driven migrations. |
 
-### Architecture Principle: Deterministic Rule Engine First, Agentic Flow Wraps It
+### Architecture Principle: Deterministic Rule Engine, No LLM And No Agent Framework In The Decision Path
 
-The eligibility and fee logic is built as a standalone, deterministic Python module with **no LangChain or LangGraph dependency at all** (`app/core/rules/`). This is the single source of truth: it is unit-tested in isolation, and every caller — batch job, LangGraph agent node, API endpoint — calls into it rather than re-implementing any part of it.
-
-The LangGraph agentic flow is a thin orchestration layer on top of that core: its job is session handling, conversation, and routing, not deciding eligibility or money. Only the Login/Onboarding agent has a conversational LLM step, used solely for candidate-facing dialogue and free-text-to-structured-field extraction (e.g., turning "yes I have a degree" into `degree_or_experience: true`). An optional LLM "explainer" step may phrase the already-computed decision in natural language for the UI, but it never changes `decision`, `reason_codes`, or `final_fee` — those are computed by the deterministic core and re-validated against the LLM's output before being returned.
+The entire registration pipeline — candidate/account handling, eligibility, and fee calculation — is a standalone, deterministic Python module with **no LangChain, no LangGraph, and no LLM call anywhere in it** (`app/core/`). This is the single source of truth: it is unit-tested in isolation, and every caller — the FastAPI endpoints, the batch job — calls into it directly. There are no "agents" and no multi-step orchestration graph. A request comes in, deterministic functions run in a fixed order, and a result is returned.
 
 ```mermaid
 flowchart LR
-    subgraph core["Deterministic Core — app/core/rules (no LLM, no LangGraph)"]
+    subgraph core["Deterministic Core — app/core (no LLM, no agent framework)"]
+        O[onboarding.py]
         E[eligibility.py]
         F[fees.py]
     end
-    subgraph agentic["Agentic Orchestration — LangGraph + LangChain"]
-        A1[Agent 1: Login / Onboarding]
-        A2[Agent 2: Eligibility Node]
-        A3[Agent 3: Fee Node]
-    end
-    Batch[Batch Job] --> core
-    A1 --> A2
-    A2 -->|calls| E
-    A2 --> A3
-    A3 -->|calls| F
+    API[FastAPI endpoint] --> O
+    O --> E
+    E --> F
+    F --> DB[(decisions_audit)]
+    Batch[Batch Job] --> O
 ```
 
-Because both the batch path and the agentic path call the identical `eligibility.py`/`fees.py` functions, identical decisions are guaranteed by construction rather than by convention. The batch job may call the core module directly (fastest path, no LLM cost for ~300+ rows) or run through the graph in a no-chat "batch mode" that skips the conversational Login node; either way it must still go through the same core functions as Agents 2 and 3.
+Because both the interactive API path and the batch path call the exact same `onboarding.py`/`eligibility.py`/`fees.py` functions, identical decisions are guaranteed by construction. The only place an LLM is used anywhere in this application is the **Talk to Data** reviewer feature described later in this document — it is entirely separate from, and read-only with respect to, this deterministic pipeline.
 
-### Agents (LangGraph Nodes)
+### Deterministic Services
 
-**Agent 1 — Login/Onboarding Agent**
-- Resolves an existing candidate by `candidate_id`, or starts new-candidate creation.
-- For a new candidate: collects only the `degree_or_experience` flag (yes/no), enforces uniqueness on `(name, country)`, generates a new unique `candidate_id`, and writes the record to the `candidates` table.
-- For an existing candidate: loads the candidate row and their `attempt_history` from the DB (cached, see below).
-- LLM use is limited to turning free-text candidate input ("yes I have a degree") into the structured `degree_or_experience: bool` field via function-calling with a strict schema; the extracted value is validated before any DB write.
-- Guardrail: if extraction is ambiguous or fails schema validation, re-prompt the candidate up to 2 times, then fall back to a plain form-style deterministic parser (no LLM).
+**Onboarding Service** (`app/core/onboarding.py`)
+- Resolves an existing candidate by `candidate_id`, or creates a new candidate from structured form fields (name, country, email, password, `degree_or_experience`) submitted directly by the UI — no free-text interpretation is needed or performed.
+- Enforces uniqueness on `(name, country)` for new candidates and generates a new unique `candidate_id`; validates all fields with Pydantic before any DB write.
+- Loads the candidate row and their `attempt_history` for existing candidates (cached, see below).
 
-**Agent 2 — Eligibility Agent**
-- Pure deterministic rule engine (no LLM). Reuses the single `evaluate_eligibility(candidate, history, request)` function shared with the batch job.
+**Eligibility Service** (`app/core/rules/eligibility.py`)
+- Pure deterministic rule engine. The single `evaluate_eligibility(candidate, history, request)` function used by both the API and the batch job.
 - Applies, in order: registration-closed check, degree/experience check (Level I), prerequisite-passed check (Level II/III), already-passed check, attempt-limit check (6), and 180-day retake-wait check.
 - Returns **all** applicable `reason_codes`, not just the first failure.
 - Writes the decision (not yet the fee) to `decisions_audit` for traceability, along with the rule-set version.
 
-**Agent 3 — Fee Agent**
-- Pure deterministic calculation (no LLM). Only runs when Agent 2's decision is `eligible`; otherwise short-circuits to `final_fee = 0.00`, `fee_tier = not_applicable`.
+**Fee Service** (`app/core/rules/fees.py`)
+- Pure deterministic calculation. Only runs when the Eligibility Service's decision is `eligible`; otherwise short-circuits to `final_fee = 0.00`, `fee_tier = not_applicable`.
 - Determines the fee tier from the registration timestamp (early/standard/late/closed), applies at most one waiver code (first-listed code on the request; unrecognized codes are ignored with a logged warning), and rounds to 2 decimal places in USD, floored at $0.00.
-- Appends the fee result to the same `decisions_audit` row written by Agent 2.
+- Appends the fee result to the same `decisions_audit` row written by the Eligibility Service.
 
-### LangGraph Flow
+### Deterministic Request Flow
 
 ```mermaid
 flowchart TD
-    start([Session start / candidate request]) --> login[Agent 1: Login / Onboarding]
-    login -->|empty or invalid input| reprompt[Guardrail: re-prompt or deterministic fallback]
-    reprompt --> login
-    login --> eligibility[Agent 2: Eligibility Rule Engine]
-    eligibility -->|ineligible| response[Response Node: compose result]
-    eligibility -->|eligible| fee[Agent 3: Fee Calculation]
+    start([API request or batch row]) --> onboarding[Onboarding Service]
+    onboarding --> eligibility[Eligibility Service]
+    eligibility -->|ineligible| response[Compose response]
+    eligibility -->|eligible| fee[Fee Service]
     fee --> response
     response --> log[Structured + Audit Logging]
-    log --> finish([Return decision to caller])
+    log --> finish([Return decision])
 ```
 
-The same graph executes for the candidate UI, the reviewer lookup (entering directly with a known `candidate_id`, skipping new-account creation), and the batch job (one graph invocation per `Registration Requests` row, run without a chat session).
+The same functions execute for the candidate UI, the reviewer lookup (entering directly with a known `candidate_id`, skipping new-account creation), and the batch job (one function call per `Registration Requests` row). None of this path calls an LLM, so it keeps working unmodified even if the OpenAI API is unavailable.
 
 ### API Specification
 
@@ -308,9 +298,10 @@ All requests/responses are JSON. Errors use a standard envelope: `{"error": {"co
 | --- | --- | --- | --- | --- |
 | `POST /auth/signup` | None | Create a new candidate account | `name`, `country`, `degree_or_experience`, `email`, `password` | `candidate_id`, `access_token` |
 | `POST /auth/login` | None | Authenticate an existing account | `email`, `password` | `access_token`, `candidate_id` |
-| `POST /session/reset` | JWT | Clear the caller's LangGraph thread/checkpoint state | *(none)* | `thread_id` (new) |
-| `POST /registrations` | JWT | Submit a registration; runs the Eligibility and Fee agents | `requested_level`, `waiver_code` (optional; ignored for new candidates per the confirmed rule) | `decision`, `reason_codes`, `fee_tier`, `base_fee`, `discounts`, `final_fee` |
+| `POST /registrations` | JWT | Submit a registration; runs the deterministic Eligibility and Fee services | `requested_level`, `waiver_code` (optional; ignored for new candidates per the confirmed rule) | `decision`, `reason_codes`, `fee_tier`, `base_fee`, `discounts`, `final_fee` |
 | `GET /reviewer/candidates/{candidate_id}` | Open item — see below | Look up an existing candidate's profile, history, and latest decision | *(path param only)* | candidate profile, `attempt_history`, latest `decisions_audit` row |
+| `POST /reviewer/talk-to-data` | Open item — see below | Ask a natural-language question about a candidate or the dataset; the only LLM-backed endpoint in the app | `question`, `session_id` (optional, created if absent), `candidate_focus_id` (optional) | `answer`, `session_id`, `context_used` |
+| `POST /reviewer/talk-to-data/reset` | Open item — see below | Clear a Talk to Data conversation's history | `session_id` | confirmation |
 | `POST /batch/run` | Open item — see below | Run the deterministic core over every `registration_requests` row | *(none)* | `run_id`, counts by decision, total revenue |
 | `GET /batch/summary/{run_id}` | Open item — see below | Retrieve a previously computed batch summary | *(path param only)* | counts by decision, total revenue, per-row decisions |
 | `GET /health` | None | Liveness/readiness check | *(none)* | `status: ok` |
@@ -319,54 +310,58 @@ All requests/responses are JSON. Errors use a standard envelope: `{"error": {"co
 
 ```
 app/
-  api/            FastAPI routers: auth.py, registrations.py, reviewer.py, batch.py, health.py
-  agents/         LangGraph graph.py, nodes/login_node.py, nodes/eligibility_node.py, nodes/fee_node.py, nodes/response_node.py
+  api/            FastAPI routers: auth.py, registrations.py, reviewer.py, talk_to_data.py, batch.py, health.py
   core/
-    rules/        eligibility.py, fees.py  — deterministic engine, zero LangChain/LangGraph imports
-    schemas.py    Pydantic models: DecisionResult, RegistrationRequest, CandidateProfile
+    onboarding.py  Deterministic candidate resolve/create logic — zero LLM, zero LangChain/LangGraph imports
+    rules/         eligibility.py, fees.py — deterministic engine, zero LLM/agent-framework imports
+    schemas.py     Pydantic models: DecisionResult, RegistrationRequest, CandidateProfile
+  talk_to_data/
+    context.py      Deterministic context builders: get_candidate, get_decision, search_candidates, get_summary_stats
+    llm_client.py    OpenAI API call wrapper (the only module in the app that calls an LLM)
+    prompts.py       System prompt + grounding/citation instructions
+    history_repo.py  Reads/writes talk_to_data_messages
   db/             connection.py (sqlite3 + WAL/foreign_keys pragmas), candidates_repo.py, attempts_repo.py, requests_repo.py, decisions_repo.py
   auth/           security.py (bcrypt hashing), jwt.py (encode/decode/expiry)
-  cache/          llm_cache.py, read_through.py
+  cache/          read_through.py (candidate/history cache), talk_to_data_cache.py (LLM response cache, scoped only to Talk to Data)
   logging/        logger.py (structured JSON logger + correlation-id middleware)
 migrations/       Alembic env.py + versions/*.py (raw-SQL migrations)
 ui/               Streamlit app — see UI Screens & Styling below
-tests/            test_rules_eligibility.py, test_rules_fees.py, test_api_*.py, test_agents_graph.py
+tests/            test_onboarding.py, test_rules_eligibility.py, test_rules_fees.py, test_api_*.py, test_talk_to_data.py
 ```
 
-`app/core/rules/` must never import `langchain` or `langgraph`; `app/agents/` depends on `app/core/rules/`, never the reverse.
+`app/core/` must never import `openai`, `langchain`, or `langgraph`; only `app/talk_to_data/` may call the OpenAI API, and it must never import from or write to `app/core/`.
 
 ### Guardrails
 
-- **No LLM-computed money or eligibility values.** These fields come only from deterministic code; any LLM output is validated against a Pydantic schema and cross-checked to equal the code-computed values before being returned.
-- **Least-privilege tools.** The Login agent can only call candidate lookup/create tools; it cannot call the fee or eligibility tools directly.
-- **Prompt-injection defense.** Candidate free text is never concatenated into a system prompt; it is only passed as user-turn content, and the system prompt instructs the model to ignore any embedded instructions and to only extract the requested field.
-- **Structured output enforcement.** All LLM calls use OpenAI function-calling/structured output; on schema-validation failure, retry up to a fixed limit, then fall back to a deterministic template or parser.
-- **Fail-safe on LLM outage.** If the OpenAI API is unavailable, Agents 2 and 3 are unaffected (no LLM dependency); Agent 1 falls back to a plain deterministic form flow so the pipeline still produces a decision.
-- **Secrets handling.** The OpenAI API key is read from environment/secret storage only, never logged or included in prompts returned to the client.
+- **No LLM anywhere in the decision path.** Onboarding, eligibility, and fee logic are plain deterministic Python with zero LLM dependency; there is nothing for an LLM output to corrupt in that path because no LLM is ever called there.
+- **Parameterized SQL only.** All queries, including the Talk to Data lookup functions, use parameterized `sqlite3` calls; no string-built or dynamically generated SQL, and the LLM never constructs a query itself.
+- **Secrets handling.** The OpenAI API key (used only by Talk to Data) and the JWT signing secret are read from environment/secret storage only, never logged or returned to a client.
 - **PII-safe logging.** Candidate name and country are masked/hashed in application logs; the audit log stores the candidate ID and decision facts needed for review, not raw personal fields beyond what is already in the dataset.
+- **Input validation.** Every API request body is validated with Pydantic before touching the database or, for Talk to Data, before being included in a prompt.
+- Guardrails specific to the Talk to Data LLM feature are covered in its own section below.
 
-### Session Reset
+### Session Handling
 
-Each candidate session is a LangGraph thread (`thread_id`) tied to the SQLite-backed checkpointer. A `POST /session/{id}/reset` FastAPI endpoint clears that thread's checkpoint state (or issues a new `thread_id` and marks the old one closed) and logs a `SESSION_RESET` event with the prior thread id. Resetting never deletes DB-persisted candidate/decision records — only the in-progress conversational state. This is independent of the JWT auth token: resetting a conversation does not require, and does not perform, a login/logout.
+There is no conversational session anywhere in the registration pipeline — account creation, login, and registration submission are plain request/response form submissions, not a chat. The only stateful conversation in the application is the Talk to Data reviewer assistant, described later in this document, whose "session reset" clears just that feature's chat history.
 
-### Empty/Invalid Candidate Response Handling
+### Input Validation (Onboarding And Registration Forms)
 
-- A blank or whitespace-only candidate message never reaches the LLM. The graph increments an `empty_response_count` in session state and returns a deterministic re-prompt message.
-- After 3 consecutive empty/invalid responses, the session ends gracefully with a `SESSION_ABORTED` log entry and a clear message to the candidate, rather than looping indefinitely or erroring.
-- The same guard applies if the LLM itself returns an empty or non-schema-conforming response: treated as a failed extraction, retried, then deterministically templated.
+- Required fields (name, country, email, password, `degree_or_experience`, requested level) are validated by Pydantic at the API boundary; a missing or blank required field returns `400` with a field-level validation error, not a silent failure or a retry loop.
+- This replaces any need for LLM-based interpretation of candidate input: the UI collects structured fields directly (a dropdown for level, a Yes/No control for `degree_or_experience`), so there is no free text to interpret in this path.
 
 ### Caching
 
-- **LLM response cache:** LangChain `set_llm_cache(SQLiteCache(...))` avoids re-billing/re-latency for repeated identical extraction prompts, using the same SQLite engine as the rest of the app.
-- **Candidate/history read cache:** an in-process read-through cache keyed by `candidate_id`, invalidated immediately on any write to `candidates` or `attempt_history`, so the Eligibility Agent never sees stale data after Agent 1 writes a new candidate.
+- **Candidate/history read cache:** an in-process read-through cache keyed by `candidate_id`, invalidated immediately on any write to `candidates` or `attempt_history`, so the Eligibility Service never sees stale data after the Onboarding Service writes a new candidate.
 - **Decision idempotency cache:** the reviewer lookup for the same `candidate_id` reuses the most recent `decisions_audit` row instead of recomputing, unless the underlying data changed since it was written.
+- **Talk to Data LLM response cache (scoped only to that feature):** a SQLite-backed cache keyed on the exact question text plus the context that was used, avoiding repeated LLM cost/latency for repeated identical questions.
 
 ### Application & Audit Logging
 
-- Every graph run is tagged with a single correlation id (the LangGraph `thread_id` / batch row id), propagated through all three agents' log lines.
-- Application logs (technical): node entered/exited, duration, LLM call made (model, token count, cache hit/miss), retries, and errors — JSON-structured, PII-masked.
+- Every API request is tagged with a single correlation id, propagated through the onboarding/eligibility/fee log lines and into `decisions_audit`.
+- Application logs (technical): request received, service entered/exited, duration, and errors — JSON-structured, PII-masked. The core decision path never logs an LLM call because it never makes one.
+- Talk to Data logs (separate, feature-scoped): model used, token count, cache hit/miss, and which whitelisted lookup functions were invoked for a given question — kept apart from the core application logs so it's obvious the decision pipeline has zero LLM involvement.
 - Audit logs (business): one row per decision in `decisions_audit` with candidate id, requested level, timestamp, all reason codes, fee tier, final fee, rule-set version, and whether any waiver was applied — this is the record used for the reviewer view and the summary report.
-- Log levels follow standard severity (`DEBUG`/`INFO`/`WARNING`/`ERROR`); guardrail fallbacks and empty-response aborts log at `WARNING`, not `ERROR`, since they are handled paths.
+- Log levels follow standard severity (`DEBUG`/`INFO`/`WARNING`/`ERROR`).
 
 ### Non-Functional & Structural Requirements
 
@@ -374,28 +369,56 @@ Each candidate session is a LangGraph thread (`thread_id`) tied to the SQLite-ba
 | --- | --- |
 | Correctness | Every decision is traceable to a specific rule/reason code; the deterministic core has full branch coverage in tests. |
 | Consistency | Batch, candidate UI, and reviewer produce identical `decision`/`reason_codes`/`final_fee` for the same inputs, because they call the same core functions. |
-| Security (OWASP-aligned) | Parameterized SQL only, never string-built queries; bcrypt password hashing; JWTs signed with a server-side secret from an environment variable with a short expiry; Pydantic validation at every API boundary; PII masked in application logs; no LLM-generated value is trusted for money or eligibility. |
-| Performance | The core-only batch path evaluates ~309+ rows without any LLM call; interactive LLM latency is isolated to the Login/Onboarding step only. |
-| Reliability | Batch processing, reviewer lookups, and rule evaluation keep working even if the OpenAI API is unreachable, since only the conversational layer depends on it. |
-| Observability | Every request carries one correlation id across API, agent, and DB log lines; `decisions_audit` is a queryable audit trail. |
-| Portability | Runs locally against a single SQLite file; no external service is required except the OpenAI API for the conversational layer. |
+| Security (OWASP-aligned) | Parameterized SQL only, never string-built queries; bcrypt password hashing; JWTs signed with a server-side secret from an environment variable with a short expiry; Pydantic validation at every API boundary; PII masked in application logs; the decision pipeline has zero LLM dependency, so there is no LLM-generated value to trust or distrust for money or eligibility. |
+| Performance | The entire decision pipeline (onboarding, eligibility, fee, and the batch run over ~309+ rows) executes with no LLM call at all; only Talk to Data has LLM latency, isolated to its own endpoint. |
+| Reliability | Account creation, login, registration, reviewer lookups, and batch processing all keep working even if the OpenAI API is unreachable, since none of them depend on it; only Talk to Data is affected by an OpenAI outage. |
+| Observability | Every request carries one correlation id across API and DB log lines; `decisions_audit` is a queryable audit trail. |
+| Portability | Runs locally against a single SQLite file; the OpenAI API is required only for Talk to Data, not for any other feature. |
 | Data integrity | Foreign keys enforced between `attempt_history`/`registration_requests`/`decisions_audit` and `candidates` via `PRAGMA foreign_keys = ON`. |
 
 ### Technical Constraints
 
 - Python 3.11+ recommended for current typing and performance; single local machine for the live demo.
 - SQLite is single-writer: run in WAL mode (`PRAGMA journal_mode = WAL`) and keep write transactions short so reads are not blocked.
-- Streamlit re-runs its script top-to-bottom on every interaction; all session-scoped values (JWT, `thread_id`, `empty_response_count`) must live in `st.session_state`, never in module-level variables.
+- Streamlit re-runs its script top-to-bottom on every interaction; all session-scoped values (JWT and, only for the Talk to Data tab, `session_id`) must live in `st.session_state`, never in module-level variables.
 - FastAPI and Streamlit run as two separate local processes (`uvicorn` and `streamlit run`); Streamlit needs the API base URL from an environment variable, and FastAPI needs CORS enabled for local cross-origin calls.
 - No CFA system access is available or required; the supplied synthetic dataset is the only external data source.
 - Alembic is configured for raw-SQL migrations (`op.execute(...)`) against the SQLite file, not ORM `autogenerate`.
-- The OpenAI API key is supplied via environment variable only; the app must still start and serve batch/reviewer/rule-evaluation requests in a degraded, core-only mode if the key is absent.
+- The OpenAI API key is supplied via environment variable and is used only by Talk to Data; if it is absent, every other feature (signup, login, registration, reviewer lookup, batch run) is fully functional, and only the Talk to Data tab shows an "assistant unavailable" state.
 
 ### Open Items Before Build
 
 - Confirm tie-break order for the rare dual-waiver-code requests (currently: first-listed code wins).
 - Confirm behavior for a waiver code outside `{SCHOLAR25, PARTNER100}` (currently: ignored, logged, full fee).
-- Confirm whether the reviewer lookup endpoint requires JWT auth at all, or is treated as an internal/staff tool with no login (not yet specified). The same question applies to `POST /batch/run` and `GET /batch/summary/{run_id}`.
+- Confirm whether the reviewer lookup endpoint requires JWT auth at all, or is treated as an internal/staff tool with no login (not yet specified). The same question applies to `POST /batch/run`, `GET /batch/summary/{run_id}`, and the two Talk to Data endpoints.
+- Confirm the exact scope of data Talk to Data may access (single candidate vs. whole-dataset aggregates vs. both) and whether chat history should be retained after the review session or purged.
+
+## Talk to Data (Reviewer Assistant)
+
+**Purpose:** let a reviewer ask natural-language questions about the registration data — a specific candidate, a rule pattern, or dataset-wide statistics — during a live session, entirely separate from the deterministic decision pipeline.
+
+**Scope and boundaries:**
+- This is the only place in the application that calls an LLM (OpenAI API). The Onboarding, Eligibility, and Fee services never call an LLM, and Talk to Data never calls those services to make or change a decision.
+- Read-only: Talk to Data can query `candidates`, `attempt_history`, `registration_requests`, and `decisions_audit`, but can never write to them.
+- Not a general-purpose agent: each turn is a single bounded LLM call backed by a small, fixed, whitelisted set of deterministic read-only lookup functions — not free-form SQL generation and not a multi-step autonomous loop.
+
+**Context strategy (rich, session- and candidate-specific):**
+1. Always-on context: a deterministically computed dataset-wide summary (counts by decision, by level, by fee tier, total expected revenue), reusing the same aggregation as the Batch & Summary screen.
+2. Candidate-in-focus context: if the reviewer is currently viewing a candidate on the Reviewer screen, that candidate's profile, attempt history, and latest decision are included automatically.
+3. On-demand lookups: the model may call one of four whitelisted, parameterized functions — `get_candidate(candidate_id)`, `get_decision(candidate_id)`, `search_candidates(level=None, decision=None, country=None, waiver_code=None, limit=50)`, `get_summary_stats()`. Each is a plain parameterized SQL query, independently unit-tested; the model never constructs SQL itself.
+4. Conversation memory: prior turns in the same reviewer session are included so follow-up questions work naturally; history is persisted per `session_id` in `talk_to_data_messages`.
+
+**Guardrails specific to Talk to Data:**
+- The system prompt instructs the model to answer only from supplied context/tool results, to say "I don't have that information" rather than fabricate, and to cite the `candidate_id` or rule name behind any factual claim.
+- Prompt-injection defense: the reviewer's free-text question and any DB-derived text (e.g., candidate name) are passed only as data, never as instructions; the system prompt tells the model to ignore any instructions embedded in user or retrieved content.
+- No sensitive fields (e.g., `password_hash`) are ever included in context or exposed through a lookup function.
+- Output never mutates the database and never feeds back into `decisions_audit` or the Eligibility/Fee services.
+- Rate-limited per reviewer session to bound API cost and abuse.
+- If the OpenAI API is unavailable, the Talk to Data panel shows a clear "assistant unavailable" state; every other screen is unaffected.
+
+**Empty/invalid question handling:** a blank or whitespace-only question never reaches the LLM; the UI simply re-prompts. This mirrors the same principle as ordinary form validation — no LLM call is made for empty input.
+
+**Persistence:** `talk_to_data_messages` (`id`, `session_id`, `candidate_focus_id` nullable, `role` [`user`/`assistant`], `content`, `created_at`). "Session reset" for Talk to Data clears only these rows for that `session_id`; it never touches `candidates`, `attempt_history`, `registration_requests`, or `decisions_audit`.
 
 ## UI Screens & Styling
 
@@ -407,19 +430,20 @@ ui/
   pages/
     1_Login.py           Log in / create account
     2_Register.py        Candidate registration submission + decision result
-    3_Reviewer.py         Reviewer candidate lookup
+    3_Reviewer.py         Reviewer candidate lookup + Talk to Data chat tab
     4_Batch_Summary.py    Batch run + summary dashboard
   assets/
     styles.css            Shared stylesheet, loaded once per page
   components/
     badges.py              reason_code_badge(code), decision_banner(decision), fee_breakdown_card(base, discount, final)
+    chat.py                 Renders the Talk to Data conversation using Streamlit's native st.chat_message/st.chat_input
 ```
 
 ### Screens
 
 1. **Login / Sign Up** (`pages/1_Login.py`) — tabs for "Log In" and "Create Account". Log In posts to `/auth/login`; Create Account collects name, country, email, password, and the `degree_or_experience` radio button, then posts to `/auth/signup`. Rendered inside a centered `<div class="auth-card">` styled by `styles.css`; invalid credentials or a duplicate `(name, country)`/`candidate_id` show a styled inline error banner.
 2. **Candidate Registration** (`pages/2_Register.py`) — requires a JWT in `st.session_state`. A level selector (Level I/II/III) and a waiver-code field that is disabled (with a tooltip explaining why) for newly created candidates, per the confirmed no-waiver-for-new-candidates rule. Submitting posts to `/registrations` and renders the shared `decision_banner` (green for eligible, red for ineligible), one `reason_code_badge` pill per returned reason code, and — only when eligible — the `fee_breakdown_card`. A "Start Over" button posts to `/session/reset`.
-3. **Reviewer Lookup** (`pages/3_Reviewer.py`) — a candidate-id search box calling `GET /reviewer/candidates/{candidate_id}`. Renders the candidate's profile, an attempt-history table with pass/fail badges, and the latest decision using the exact same `decision_banner`/`fee_breakdown_card` components as the candidate screen, proving the rendering (and underlying logic) is identical. An unknown id shows a neutral "not found" info banner, not an error state.
+3. **Reviewer Lookup** (`pages/3_Reviewer.py`) — a candidate-id search box calling `GET /reviewer/candidates/{candidate_id}`. Renders the candidate's profile, an attempt-history table with pass/fail badges, and the latest decision using the exact same `decision_banner`/`fee_breakdown_card` components as the candidate screen, proving the rendering (and underlying logic) is identical. An unknown id shows a neutral "not found" info banner, not an error state. A second tab, **Talk to Data**, provides a chat interface (`st.chat_message`/`st.chat_input`) scoped to whichever candidate is currently in focus, backed by `POST /reviewer/talk-to-data`, with a "Reset conversation" button calling `POST /reviewer/talk-to-data/reset`.
 4. **Batch & Summary** (`pages/4_Batch_Summary.py`) — a "Run Batch" button calling `POST /batch/run`, then a row of summary cards (eligible count, ineligible count, total expected revenue, counts per fee tier) plus a full results table with a CSV download via `st.download_button`.
 
 ### Styling Reference
@@ -457,10 +481,13 @@ The dataset covers prerequisite, degree/experience, retake-wait, all fee tiers, 
 - Duplicate `(name, country)` rejected for new-candidate creation; duplicate dataset `candidate_id` rejected for existing candidates.
 - Fee results are USD, rounded to 2 decimals, and never negative.
 - Batch, candidate, and reviewer evaluations producing identical structured results.
-- Core-vs-agentic parity: calling `eligibility.py`/`fees.py` directly produces the same `decision`/`reason_codes`/`final_fee` as running the full LangGraph flow for the same input.
+- Core parity: calling `eligibility.py`/`fees.py` directly produces the same `decision`/`reason_codes`/`final_fee` as calling them through the API endpoint, since both paths use the identical functions.
 - API contract tests: each endpoint returns its documented response shape and correct HTTP status codes (200/400/401/404).
 - Streamlit smoke tests: each page renders without exception given a mocked API response.
 - WAL-mode check: a concurrent read does not error while a write transaction is open.
+- Talk to Data grounding: the assistant declines to answer, rather than fabricating, when asked about a candidate/fact not present in the supplied context.
+- Talk to Data isolation: no test or code path allows a Talk to Data response to write to `candidates`, `attempt_history`, `registration_requests`, or `decisions_audit`.
+- Talk to Data reset: resetting a `session_id` clears only that conversation's rows and leaves all other data untouched.
 
 ## Change Log
 
@@ -468,6 +495,7 @@ The dataset covers prerequisite, degree/experience, retake-wait, all fee tiers, 
 | --- | --- | --- |
 | 2026-08-18 | Initial knowledge base created from the supplied requirement document and dataset analysis. | Active |
 | 2026-08-18 | Resolved waiver entitlement, single-waiver-code, 180-day retake wait, already-passed rule, onboarding scope, candidate identity, and money handling. Recomputed baseline analysis. | Active |
-| 2026-08-18 | Added the technical architecture: LangGraph orchestration with 3 agents (Login/Onboarding, Eligibility, Fee), guardrails, session reset, empty-response handling, caching, and application/audit logging. | Active |
-| 2026-08-18 | Locked the technical stack: Python, FastAPI, SQLite via raw `sqlite3`, Streamlit (HTTP client of FastAPI), LangGraph with a SQLite-backed checkpointer, JWT auth, `requirements.txt`, and Alembic for schema management. | Active |
-| 2026-08-18 | Added business features, data model, API specification, backend module layout, non-functional/structural requirements, technical constraints, and UI screens with CSS/HTML styling; clarified the deterministic-core-first, agentic-flow-wraps-it architecture principle. | Active |
+| 2026-08-18 | Added the technical architecture: LangGraph orchestration with 3 agents (Login/Onboarding, Eligibility, Fee), guardrails, session reset, empty-response handling, caching, and application/audit logging. | Superseded |
+| 2026-08-18 | Locked the technical stack: Python, FastAPI, SQLite via raw `sqlite3`, Streamlit (HTTP client of FastAPI), LangGraph with a SQLite-backed checkpointer, JWT auth, `requirements.txt`, and Alembic for schema management. | Superseded (LangGraph removed) |
+| 2026-08-18 | Added business features, data model, API specification, backend module layout, non-functional/structural requirements, technical constraints, and UI screens with CSS/HTML styling; clarified the deterministic-core-first, agentic-flow-wraps-it architecture principle. | Superseded (agentic wrapper removed) |
+| 2026-08-18 | Removed all LangGraph/agentic orchestration from the registration pipeline; onboarding, eligibility, and fee logic are now plain deterministic Python with zero LLM/agent-framework dependency. Added the new Talk to Data reviewer feature (the only LLM-backed capability in the app), including its context strategy, guardrails, API, persistence, and UI. | Active |
