@@ -29,7 +29,7 @@ Authentication should remain simple. Single sign-on, email verification, and pas
 | Candidate login | Authenticate with email/password and receive a JWT. | Candidate | Login / Sign Up |
 | Registration submission | Choose an exam level and, if an existing dataset candidate, an optional waiver code. | Candidate | Registration |
 | Real-time decision | Immediate eligibility decision, reason codes, and fee, using the same deterministic logic as the batch run. | Candidate | Registration |
-| Reviewer lookup | Find any existing dataset candidate and see their profile, history, and latest decision. | Reviewer/staff | Reviewer |
+| Reviewer lookup | Find any existing dataset candidate and see their profile, history, and current decision, recomputed live. | Reviewer/staff | Reviewer |
 | Talk to Data | Ask natural-language questions about a candidate or the whole dataset; LLM-powered, read-only, separate from the decision pipeline. | Reviewer/staff | Reviewer (Talk to Data tab) |
 | Batch processing run | Evaluate every row in the registration requests data and produce a summary. | Staff | Batch & Summary |
 | Decision summary report | Counts by decision category and total expected revenue. | Staff | Batch & Summary |
@@ -91,12 +91,12 @@ Every registration evaluation should return a structured result rather than only
 
 | Field | Meaning |
 | --- | --- |
-| `decision` | `eligible` or `ineligible` |
+| `decision` | `eligible`, `ineligible`, or `not_applicable` (no registration request on file to evaluate — see Reviewer Lookup below) |
 | `reason_codes` | One or more stable codes that explain the outcome |
 | `fee_tier` | `early`, `standard`, `late`, or `not_applicable` |
 | `base_fee` | Fee before waivers |
 | `discounts` | Applied waiver codes and monetary deductions |
-| `final_fee` | Amount due; `0` when ineligible |
+| `final_fee` | Amount due; `0` when ineligible or not applicable |
 | `assumptions_applied` | Any rule interpretation needed for the result |
 
 Reason codes (all applicable codes are returned together; a request is not limited to one):
@@ -108,9 +108,10 @@ Reason codes (all applicable codes are returned together; a request is not limit
 - `RETAKE_WAIT_REQUIRED`
 - `ATTEMPT_LIMIT_REACHED`
 - `ALREADY_PASSED`
-- `UNKNOWN_CANDIDATE`
+- `NO_REGISTRATION_REQUEST_ON_FILE` — reviewer-only; the candidate exists but has never submitted a registration request (41 of 350 dataset candidates)
+- `UNKNOWN_CANDIDATE` — defensive only; every documented API path resolves or 404s before this could be returned, so a compliant caller should never actually produce it
 
-The batch processor, candidate UI, and reviewer UI must call the same evaluation function to guarantee consistent decisions.
+The batch job, the candidate UI (via `POST /registrations`), and the reviewer lookup (via a live recompute, see Caching below) all call the same `app/core/` functions — directly or through the LangGraph pipeline — to guarantee consistent decisions.
 
 ## Data Model
 
@@ -154,7 +155,7 @@ SQLite is opened with `PRAGMA foreign_keys = ON` and `PRAGMA journal_mode = WAL`
 | `SCHOLAR25` | 43 |
 | Both codes | 3 |
 
-All 309 requests point to the November 2026 window, and every request references an existing candidate.
+All 309 requests point to the November 2026 window, and every request references an existing candidate. Every request is from a distinct candidate (verified: no candidate has more than one request), so 41 of the 350 candidates (350 − 309) have no registration request on file at all — relevant to the Reviewer Lookup's live-recompute behavior below.
 
 ## Baseline Batch Analysis
 
@@ -194,16 +195,16 @@ Five requests fail both the degree/experience and retake-wait rules. All applica
 | Deadline timezone | Deadlines are inclusive through the end of the stated calendar date, in the application timezone. |
 | Retake wait | Exactly 180 days from the failed exam date, not calendar months. |
 | Waiver authorization | Waiver codes only apply to existing candidates whose request already carries a code; codes are trusted as-is (no separate entitlement check). New candidates never have a waiver option. |
-| Combined waivers | Only the first waiver code listed on a request is applied; any additional codes are ignored. |
+| Combined waivers (tie-break) | Only the first waiver code listed in `waiver_codes` is applied; any additional codes are ignored. Finalized default — only 3 dataset requests carry both codes. |
 | Repeat registration after a pass | Not allowed; a request for an already-passed level is ineligible with reason `ALREADY_PASSED`. |
 | Multiple failures | Return every applicable reason code; no single primary reason is required. |
 | New-candidate onboarding | Only the `degree_or_experience` flag is collected; no other fields. |
 | Candidate identity | Existing candidates use their unique dataset `candidate_id`. New candidates are made unique by `(name, country)` and receive a newly generated candidate ID. |
 | Money handling | USD, rounded to 2 decimal places, floored at $0.00. |
-| Tie-break when multiple waiver codes exist | Finalized default: apply whichever code appears first in the `waiver_codes` field; ignore the rest. Only 3 dataset requests are affected. |
 | Unrecognized waiver code | Finalized default: treat as no waiver (full applicable fee), log a warning, do not reject the registration. |
-| Endpoint access control | Every endpoint requires a JWT; a `role` claim (`candidate`/`staff`) gates access — `/registrations` is `candidate`-only and derives `candidate_id` from the token; `/reviewer/*`, `/batch/*`, and the Talk to Data endpoints are `staff`-only. |
-| Talk to Data scope and retention | Scope includes both single-candidate lookups and whole-dataset aggregates (already reflected in its context strategy). Chat history is retained indefinitely in `talk_to_data_messages` and cleared only by an explicit reviewer reset; no automatic purge for this exercise. |
+| Endpoint access control | Every endpoint requires a JWT (default expiry: 60 minutes); a `role` claim (`candidate`/`staff`) gates access — `/registrations` is `candidate`-only and derives `candidate_id` from the token; `/reviewer/*`, `/batch/*`, and the Talk to Data endpoints are `staff`-only. |
+| Talk to Data scope and retention | Scope includes both single-candidate lookups and whole-dataset aggregates (already reflected in its context strategy). Chat history is retained indefinitely in `talk_to_data_messages` and cleared only by an explicit reviewer reset; no automatic purge for this exercise. Rate-limited by default to 20 questions per 10-minute window per session. |
+| Reviewer lookup recompute | `GET /reviewer/candidates/{candidate_id}` recomputes the decision live through the same agent pipeline using that candidate's one registration request (if any), rather than only reading a stale stored value; a candidate with no request on file returns `decision: not_applicable`, reason `NO_REGISTRATION_REQUEST_ON_FILE`. |
 
 ## Technical Architecture
 
@@ -216,7 +217,7 @@ Five requests fail both the degree/experience and retake-wait rules. All applica
 | UI | Streamlit | Candidate registration flow and the reviewer lookup, as views/pages of one app, calling FastAPI exclusively — no direct import of service code. |
 | Persistence | SQLite, accessed via raw `sqlite3` + parameterized SQL (no ORM) | Tables mirror the dataset: `candidates`, `attempt_history`, `registration_requests`, `decisions_audit`, plus `talk_to_data_messages`. Matches the explicit "SQL3" stack choice. |
 | Schema management | Alembic, with raw-SQL migrations (`op.execute(...)`) rather than ORM models | Gives versioned, repeatable schema changes without requiring SQLAlchemy models on top of raw `sqlite3`. |
-| Auth | JWT (stateless bearer tokens) + bcrypt-hashed passwords | Chosen over server-side sessions; no revocation/blacklist is implemented, which is an accepted tradeoff since auth is explicitly "not the focus". |
+| Auth | JWT (stateless bearer tokens, 60-minute default expiry) + bcrypt-hashed passwords | Chosen over server-side sessions; no revocation/blacklist is implemented, which is an accepted tradeoff since auth is explicitly "not the focus". |
 | Orchestration | LangGraph, used two ways: (1) a 3-node deterministic pipeline (Login Agent, Ingestion/Eligibility Agent, Fee Agent) with zero LLM calls, and (2) a separate multi-step flow inside Talk to Data | Gives both the registration pipeline and Talk to Data a consistent, inspectable graph structure without putting an LLM anywhere near eligibility or fee decisions. |
 | Decision pipeline | Deterministic Python (`app/core/`), invoked by thin LangGraph nodes (`app/agents/`) | No LLM anywhere in onboarding, eligibility, or fee logic; the nodes only orchestrate calls into `app/core/`, they never re-implement its logic. |
 | Talk to Data LLM layer | LangChain + LangGraph (`ChatOpenAI`, tool-calling, a Router → Retrieve → Synthesize → Guardrail flow) over the OpenAI API | Required, not optional. The only place an LLM is called in the app; entirely separate from, and read-only with respect to, the decision pipeline. |
@@ -236,7 +237,7 @@ Five requests fail both the degree/experience and retake-wait rules. All applica
 | Talk to Data persistence | `talk_to_data_messages` SQLite table, keyed by `session_id` | Chat history survives an API process restart; scoped only to this feature, not shared with the decision pipeline; retained indefinitely and cleared only on an explicit reset (see Talk to Data section). |
 | Testing framework | pytest, `pytest-cov`, FastAPI `TestClient` | All unit, API, and Talk to Data tests (with a mocked OpenAI client) run under pytest; see Testing Strategy below. |
 | Access control | Every endpoint requires a JWT; a `role` claim (`candidate`/`staff`) gates candidate-only vs. staff-only endpoints | Closes the previously open question of whether reviewer/batch/Talk to Data endpoints need auth. `/registrations` derives `candidate_id` from the token's `sub` claim, never from the request body, preventing one candidate from submitting on behalf of another. |
-| Authentication | JWT-based stateless tokens, bcrypt password hashing | Simple by design. Known tradeoff: without a server-side session table there is no true token revocation/logout; acceptable given auth is explicitly out of scope for rigor. |
+| Authentication | JWT-based stateless tokens (60-minute default expiry), bcrypt password hashing | Simple by design. Known tradeoff: without a server-side session table there is no true token revocation/logout; acceptable given auth is explicitly out of scope for rigor. |
 | Dependency management | `requirements.txt` + venv | No Poetry/uv; kept to the minimum needed to run the exercise. |
 | Schema management | Alembic | Applied as raw-SQL migrations against the hand-written schema, not ORM-model-driven migrations. |
 
@@ -314,12 +315,12 @@ All requests/responses are JSON. Errors use a standard envelope: `{"error": {"co
 | `POST /auth/signup` | None | Create a new candidate account | `name`, `country`, `degree_or_experience`, `email`, `password` | `candidate_id`, `access_token` |
 | `POST /auth/login` | None | Authenticate an existing candidate account | `email`, `password` | `access_token` (`role: candidate`), `candidate_id` |
 | `POST /auth/staff/login` | None | Authenticate a seeded staff/reviewer account | `email`, `password` | `access_token` (`role: staff`) |
-| `POST /registrations` | JWT, `role: candidate` | Submit a registration; runs the deterministic Eligibility and Fee services. `candidate_id` is taken from the token, never from the request body. | `requested_level`, `waiver_code` (optional; ignored for new candidates per the confirmed rule) | `decision`, `reason_codes`, `fee_tier`, `base_fee`, `discounts`, `final_fee` |
-| `GET /reviewer/candidates/{candidate_id}` | JWT, `role: staff` | Look up an existing candidate's profile, history, and latest decision | *(path param only)* | candidate profile, `attempt_history`, latest `decisions_audit` row |
+| `POST /registrations` | JWT, `role: candidate` | Submit a registration; runs the Login, Ingestion/Eligibility, and Fee agents. `candidate_id` is taken from the token, never from the request body. | `requested_level`, `waiver_code` (optional; ignored for new candidates per the confirmed rule) | `decision`, `reason_codes`, `fee_tier`, `base_fee`, `discounts`, `final_fee` |
+| `GET /reviewer/candidates/{candidate_id}` | JWT, `role: staff` | Look up an existing candidate's profile and history, and recompute their decision live through the same agent pipeline (using that candidate's one request, if any) — see Caching below for when this writes a new `decisions_audit` row versus reusing one | *(path param only)* | candidate profile, `attempt_history`, current decision (`not_applicable`/`NO_REGISTRATION_REQUEST_ON_FILE` if no request exists) |
 | `POST /reviewer/talk-to-data` | JWT, `role: staff` | Ask a natural-language question about a candidate or the dataset; the only LLM-backed endpoint in the app | `question`, `session_id` (optional, created if absent), `candidate_focus_id` (optional) | `answer`, `session_id`, `context_used` |
 | `POST /reviewer/talk-to-data/reset` | JWT, `role: staff` | Clear a Talk to Data conversation's history | `session_id` | confirmation |
-| `POST /batch/run` | JWT, `role: staff` | Run the deterministic core over every `registration_requests` row | *(none)* | `run_id`, counts by decision, total revenue |
-| `GET /batch/summary/{run_id}` | JWT, `role: staff` | Retrieve a previously computed batch summary | *(path param only)* | counts by decision, total revenue, per-row decisions |
+| `POST /batch/run` | JWT, `role: staff` | Run the Login, Ingestion/Eligibility, and Fee agents (or `app/core/` directly) over every `registration_requests` row | *(none)* | `run_id`, counts by decision, total revenue |
+| `GET /batch/summary/{run_id}` | JWT, `role: staff` | Re-fetch a previously computed batch summary, e.g., after a UI reload | *(path param only)* | counts by decision, total revenue, per-row decisions |
 | `GET /health` | None | Liveness/readiness check | *(none)* | `status: ok` |
 
 ### Backend Service Modules
@@ -371,15 +372,15 @@ There is no conversational session anywhere in the registration pipeline — acc
 
 ### Caching
 
-- **Candidate/history read cache:** an in-process read-through cache keyed by `candidate_id`, invalidated immediately on any write to `candidates` or `attempt_history`, so the Eligibility Service never sees stale data after the Onboarding Service writes a new candidate.
-- **Decision idempotency cache:** the reviewer lookup for the same `candidate_id` reuses the most recent `decisions_audit` row instead of recomputing, unless the underlying data changed since it was written.
+- **Candidate/history read cache:** an in-process read-through cache keyed by `candidate_id`, invalidated immediately on any write to `candidates` or `attempt_history`, so the Ingestion/Eligibility Agent never sees stale data after the Login Agent writes a new candidate.
+- **Decision idempotency cache (reviewer live recompute):** `GET /reviewer/candidates/{candidate_id}` always recomputes the decision live through the same agent pipeline, using the candidate's one registration request if they have one. The recomputed result is compared to the most recent `decisions_audit` row for that candidate; a new row (`source = 'reviewer'`) is written only if the result differs (e.g., a deadline boundary or retake-wait window has since passed), otherwise the existing row is reused — avoiding redundant writes without ever serving a stale decision. A candidate with no registration request on file (41 of 350 in the dataset) returns `decision: not_applicable`, reason `NO_REGISTRATION_REQUEST_ON_FILE`, with no `decisions_audit` row written.
 - **Talk to Data LLM response cache (scoped only to that feature):** LangChain's `set_llm_cache(SQLiteCache(...))`, keyed on the exact question text plus the context that was used, avoiding repeated LLM cost/latency for repeated identical questions.
 
 ### Application & Audit Logging
 
 - Every API request is tagged with a single correlation id, propagated through the onboarding/eligibility/fee log lines and into `decisions_audit`.
 - Application logs (technical): request received, service entered/exited, duration, and errors — JSON-structured, PII-masked. The core decision path never logs an LLM call because it never makes one.
-- Talk to Data logs (separate, feature-scoped): model used, token count, cache hit/miss, and which whitelisted lookup functions were invoked for a given question — kept apart from the core application logs so it's obvious the decision pipeline has zero LLM involvement.
+- Talk to Data logs (separate, feature-scoped): which LangGraph node ran (Router/Retrieve/Synthesize/Guardrail), model used, token count, cache hit/miss, and which whitelisted lookup functions were invoked for a given question — kept apart from the core application logs so it's obvious the decision pipeline has zero LLM involvement.
 - Audit logs (business): one row per decision in `decisions_audit` with candidate id, requested level, timestamp, all reason codes, fee tier, final fee, rule-set version, and whether any waiver was applied — this is the record used for the reviewer view and the summary report.
 - Log levels follow standard severity (`DEBUG`/`INFO`/`WARNING`/`ERROR`).
 
@@ -389,7 +390,7 @@ There is no conversational session anywhere in the registration pipeline — acc
 | --- | --- |
 | Correctness | Every decision is traceable to a specific rule/reason code; the deterministic core has full branch coverage in pytest, enforced via `pytest-cov`. |
 | Consistency | Batch, candidate UI, and reviewer produce identical `decision`/`reason_codes`/`final_fee` for the same inputs, because they call the same core functions. |
-| Security (OWASP-aligned) | Parameterized SQL only, never string-built queries; bcrypt password hashing; JWTs signed with a server-side secret from an environment variable with a short expiry and a `role` claim enforced on every request (OWASP A01 broken access control); Pydantic validation at every API boundary; PII masked in application logs; the decision pipeline has zero LLM dependency, so there is no LLM-generated value to trust or distrust for money or eligibility. |
+| Security (OWASP-aligned) | Parameterized SQL only, never string-built queries; bcrypt password hashing; JWTs signed with a server-side secret from an environment variable with a short expiry (default: 60 minutes) and a `role` claim enforced on every request (OWASP A01 broken access control); Pydantic validation at every API boundary; PII masked in application logs; the decision pipeline has zero LLM dependency, so there is no LLM-generated value to trust or distrust for money or eligibility. |
 | Performance | The entire decision pipeline (onboarding, eligibility, fee, and the batch run over ~309+ rows) executes with no LLM call at all; only Talk to Data has LLM latency, isolated to its own endpoint. |
 | Reliability | Account creation, login, registration, reviewer lookups, and batch processing all keep working even if the OpenAI API is unreachable, since none of them depend on it; only Talk to Data is affected by an OpenAI outage. |
 | Observability | Every request carries one correlation id across API and DB log lines; `decisions_audit` is a queryable audit trail. |
@@ -458,7 +459,7 @@ flowchart LR
 - **Bounded graph, not autonomous:** the LangGraph flow has a fixed, small set of nodes and at most one Retrieve pass per turn; it cannot add new nodes, call unlisted tools, or loop indefinitely.
 - No sensitive fields (e.g., `password_hash`) are ever included in context or exposed through a lookup function.
 - Output never mutates the database and never feeds back into `decisions_audit` or the Login/Ingestion-Eligibility/Fee agents.
-- Rate-limited per reviewer session to bound API cost and abuse.
+- Rate-limited per reviewer session to bound API cost and abuse (default: 20 questions per 10-minute window; further questions return a clear "please wait" message, not a silent failure).
 - If the OpenAI API is unavailable, the Talk to Data panel shows a clear "assistant unavailable" state; every other screen is unaffected.
 
 **Empty/invalid question handling:** a blank or whitespace-only question never reaches the LLM; the UI simply re-prompts. This mirrors the same principle as ordinary form validation — no LLM call is made for empty input.
@@ -488,7 +489,7 @@ ui/
 
 1. **Login / Sign Up** (`pages/1_Login.py`) — tabs for "Log In", "Create Account", and "Staff Login". Log In posts to `/auth/login`; Create Account collects name, country, email, password, and the `degree_or_experience` radio button, then posts to `/auth/signup`; Staff Login posts email/password to `/auth/staff/login` (there is no staff sign-up tab, since staff accounts are seeded, not self-registered). Rendered inside a centered `<div class="auth-card">` styled by `styles.css`; invalid credentials or a duplicate `(name, country)`/`candidate_id` show a styled inline error banner.
 2. **Candidate Registration** (`pages/2_Register.py`) — requires a candidate JWT in `st.session_state`. A level selector (Level I/II/III) and a waiver-code field that is disabled (with a tooltip explaining why) for newly created candidates, per the confirmed no-waiver-for-new-candidates rule. Submitting posts to `/registrations` and renders the shared `decision_banner` (green for eligible, red for ineligible), one `reason_code_badge` pill per returned reason code, and — only when eligible — the `fee_breakdown_card`. A "Start Over" button clears the form's local `st.session_state`; there is no server-side session to reset for this screen.
-3. **Reviewer Lookup** (`pages/3_Reviewer.py`) — requires a staff JWT (redirects to the Staff Login tab if absent). A candidate-id search box calling `GET /reviewer/candidates/{candidate_id}`. Renders the candidate's profile, an attempt-history table with pass/fail badges, and the latest decision using the exact same `decision_banner`/`fee_breakdown_card` components as the candidate screen, proving the rendering (and underlying logic) is identical. An unknown id shows a neutral "not found" info banner, not an error state. A second tab, **Talk to Data**, provides a chat interface (`st.chat_message`/`st.chat_input`) scoped to whichever candidate is currently in focus, backed by `POST /reviewer/talk-to-data`, with a "Reset conversation" button calling `POST /reviewer/talk-to-data/reset`.
+3. **Reviewer Lookup** (`pages/3_Reviewer.py`) — requires a staff JWT (redirects to the Staff Login tab if absent). A candidate-id search box calling `GET /reviewer/candidates/{candidate_id}`, which recomputes the decision live so what the reviewer sees always reflects the current data and rules. Renders the candidate's profile, an attempt-history table with pass/fail badges, and the decision using the exact same `decision_banner`/`fee_breakdown_card` components as the candidate screen, proving the rendering (and underlying logic) is identical. A candidate with no registration request on file shows a neutral informational banner (`NO_REGISTRATION_REQUEST_ON_FILE`), not an error. An unknown id shows a neutral "not found" info banner, not an error state. A second tab, **Talk to Data**, provides a chat interface (`st.chat_message`/`st.chat_input`) scoped to whichever candidate is currently in focus, backed by `POST /reviewer/talk-to-data`, with a "Reset conversation" button calling `POST /reviewer/talk-to-data/reset`.
 4. **Batch & Summary** (`pages/4_Batch_Summary.py`) — requires a staff JWT. A "Run Batch" button calling `POST /batch/run`, then a row of summary cards (eligible count, ineligible count, total expected revenue, counts per fee tier) plus a full results table with a CSV download via `st.download_button`.
 
 ### Styling Reference
@@ -539,6 +540,8 @@ The dataset covers prerequisite, degree/experience, retake-wait, all fee tiers, 
 - Duplicate `(name, country)` rejected for new-candidate creation; duplicate dataset `candidate_id` rejected for existing candidates.
 - Fee results are USD, rounded to 2 decimals, and never negative.
 - Batch, candidate, and reviewer evaluations producing identical structured results.
+- Reviewer live recompute: viewing a candidate via `GET /reviewer/candidates/{candidate_id}` twice with no underlying data change reuses the existing `decisions_audit` row rather than writing a duplicate; a change to the underlying data (e.g., a deadline boundary crossed) produces a new row with `source = 'reviewer'`.
+- No registration request on file: a candidate with zero rows in `registration_requests` (41 of 350 in the dataset) returns `decision: not_applicable` with reason `NO_REGISTRATION_REQUEST_ON_FILE`, not an error and not a fabricated eligibility result.
 - Core parity: calling `eligibility.py`/`fees.py` directly produces the same `decision`/`reason_codes`/`final_fee` as running them through the LangGraph pipeline (Login → Ingestion/Eligibility → Fee agents), since both paths use the identical core functions.
 - Zero-LLM regression check: a static import test asserts `app/core/` and `app/agents/` never import `openai` or a LangChain LLM class, so the pipeline's no-LLM guarantee cannot silently regress.
 - API contract tests: each endpoint returns its documented response shape and correct HTTP status codes (200/400/401/404).
@@ -562,4 +565,5 @@ The dataset covers prerequisite, degree/experience, retake-wait, all fee tiers, 
 | 2026-08-18 | Added business features, data model, API specification, backend module layout, non-functional/structural requirements, technical constraints, and UI screens with CSS/HTML styling; clarified the deterministic-core-first, agentic-flow-wraps-it architecture principle. | Superseded (agentic wrapper removed) |
 | 2026-08-18 | Removed all LangGraph/agentic orchestration from the registration pipeline; onboarding, eligibility, and fee logic are now plain deterministic Python with zero LLM/agent-framework dependency. Added the new Talk to Data reviewer feature (the only LLM-backed capability in the app), including its context strategy, guardrails, API, persistence, and UI. | Superseded (see next entry) |
 | 2026-08-18 | Made LangChain mandatory (not optional) for Talk to Data; formalized pytest as the testing framework with a new Testing Strategy section; added a `staff_users` table and role-based JWT access control (`candidate`/`staff`) to close the endpoint-auth open item; finalized the dual-waiver tie-break and unrecognized-waiver-code assumptions as confirmed decisions; finalized Talk to Data's scope and retention; fixed a stale `/session/reset` reference left over from the agentic-flow removal. All previously open items are now resolved. | Superseded (see next entry) |
-| 2026-08-18 | Reintroduced LangGraph, but only as an orchestration layer: the registration pipeline is now 3 deterministic agents (Login, Ingestion/Eligibility, Fee) that are thin LangGraph nodes delegating to the unchanged `app/core/` functions, with zero LLM calls. Upgraded Talk to Data from a single bounded LLM call to a small LangGraph flow (Router → Retrieve → Synthesize → Guardrail) to support multi-step reviewer questions, while keeping it read-only and bounded to the 4 whitelisted lookup functions. | Active |
+| 2026-08-18 | Reintroduced LangGraph, but only as an orchestration layer: the registration pipeline is now 3 deterministic agents (Login, Ingestion/Eligibility, Fee) that are thin LangGraph nodes delegating to the unchanged `app/core/` functions, with zero LLM calls. Upgraded Talk to Data from a single bounded LLM call to a small LangGraph flow (Router → Retrieve → Synthesize → Guardrail) to support multi-step reviewer questions, while keeping it read-only and bounded to the 4 whitelisted lookup functions. | Superseded (see next entry) |
+| 2026-08-18 | Full correctness pass: merged a duplicated waiver-tie-break decision row, fixed stale "Eligibility/Onboarding Service" naming left over from the agent rename, formalized that reviewer lookups recompute decisions live (verified against the dataset: 41 of 350 candidates have no registration request on file, and none have more than one), added the `NO_REGISTRATION_REQUEST_ON_FILE` reason code and a `not_applicable` decision state, noted `UNKNOWN_CANDIDATE` as defensive-only, and set concrete defaults for JWT expiry (60 minutes) and Talk to Data rate limiting (20 questions/10 minutes). | Active |
