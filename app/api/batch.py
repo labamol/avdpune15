@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from app.auth.jwt import require_role
 from app.config import get_settings
 from app.core.batch_service import run_batch
+from app.db.batch_runs_repo import get_batch_run
 from app.db.connection import connect
 from app.db.schema import initialize_schema
 
@@ -23,9 +24,9 @@ def run(_: dict = Depends(require_role("staff"))):
 def summary(run_id: str, _: dict = Depends(require_role("staff"))):
     connection = connect(get_settings().database_path)
     try:
-        row = connection.execute("SELECT * FROM batch_runs WHERE run_id = ?", (run_id,)).fetchone()
-        if row is None:
+        result = get_batch_run(connection, run_id)
+        if result is None:
             raise HTTPException(status_code=404, detail="Batch run not found")
-        return {"run_id": row["run_id"], "status": row["status"], "decision_counts": __import__("json").loads(row["decision_counts"]), "fee_tier_counts": __import__("json").loads(row["fee_tier_counts"]), "expected_revenue": row["expected_revenue_cents"] / 100, "results": []}
+        return result
     finally:
         connection.close()

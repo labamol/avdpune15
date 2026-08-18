@@ -14,7 +14,10 @@ def retrieve(state: dict) -> dict:
 
 
 def synthesize(state: dict) -> dict:
-    return {"answer": state.get("answer", "I don't have that information."), "system_prompt": SYSTEM_PROMPT}
+    context = state.get("context", {})
+    if not context:
+        return {"answer": "I don't have that information.", "system_prompt": SYSTEM_PROMPT}
+    return {"answer": state.get("answer", str(context)), "system_prompt": SYSTEM_PROMPT}
 
 
 def guardrail(state: dict) -> dict:

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from openpyxl import load_workbook
 
+from app.auth.security import hash_password
 from app.db.connection import connect
 from app.db.schema import initialize_schema
 
@@ -49,6 +50,14 @@ def seed_workbook(connection: sqlite3.Connection, workbook_path: str | Path) -> 
     connection.commit()
 
 
+def seed_staff(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        "INSERT OR IGNORE INTO staff_users(email, password_hash, created_at) VALUES (?, ?, ?)",
+        ("reviewer@example.com", hash_password("reviewer-password"), datetime.now(timezone.utc).isoformat()),
+    )
+    connection.commit()
+
+
 def main() -> None:
     root = Path(__file__).resolve().parents[2]
     database = root / "data" / "cfa_registration.db"
@@ -56,6 +65,7 @@ def main() -> None:
     connection = connect(database)
     initialize_schema(connection)
     seed_workbook(connection, workbook)
+    seed_staff(connection)
     print(f"Seeded {database}")
 
 
