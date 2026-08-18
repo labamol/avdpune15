@@ -420,6 +420,25 @@ All previously open questions are now resolved with explicit defaults so impleme
 
 Any of these can still be revisited with the reviewer/stakeholder before or during the live exercise, but none block starting implementation.
 
+## Speckit Governance
+
+`docs/knowledge-base.md` is the authoritative source for this application. Every Speckit workflow stage must validate its artifact against this document before it is treated as ready:
+
+| Stage | Required validation against this knowledge base |
+| --- | --- |
+| `/speckit.specify` | The feature specification must preserve all applicable business rules, actors, decision states, API expectations, and confirmed product decisions. |
+| `/speckit.plan` | The technical plan must match the confirmed architecture: Python, FastAPI, raw `sqlite3`, Alembic raw-SQL migrations, Streamlit over HTTP, LangGraph's three deterministic agents, and LangChain/LangGraph only in Talk to Data. |
+| `/speckit.tasks` | Tasks must cover the data model, deterministic core, orchestration nodes, API, UI, security controls, Talk to Data boundaries, tests, logging, caching, and migrations specified here. |
+| `/speckit.implement` | Code and tests must be checked against this document before completion; any discrepancy is a blocker until the implementation or the knowledge base is deliberately updated and the change is recorded. |
+| `/speckit.analyze` and `/speckit.converge` | Use this document as an additional consistency baseline alongside `spec.md`, `plan.md`, and `tasks.md`; report missing requirements, contradictions, or unimplemented decisions. |
+
+The validation must explicitly confirm these non-negotiable boundaries:
+
+- Login, Ingestion/Eligibility, and Fee agents are deterministic LangGraph nodes and never call an LLM.
+- `app/core/` remains the single source of truth for eligibility and fee rules.
+- Talk to Data is the only LLM-backed feature; it is read-only, grounded by whitelisted parameterized lookups, bounded by its Router -> Retrieve -> Synthesize -> Guardrail graph, and cannot affect a decision.
+- Every implementation decision follows the confirmed business rules and data-derived expectations recorded above.
+
 ## Talk to Data (Reviewer Assistant)
 
 **Purpose:** let a reviewer ask natural-language questions about the registration data — a specific candidate, a rule pattern, or dataset-wide statistics — during a live session, entirely separate from the deterministic decision pipeline.
@@ -567,3 +586,4 @@ The dataset covers prerequisite, degree/experience, retake-wait, all fee tiers, 
 | 2026-08-18 | Made LangChain mandatory (not optional) for Talk to Data; formalized pytest as the testing framework with a new Testing Strategy section; added a `staff_users` table and role-based JWT access control (`candidate`/`staff`) to close the endpoint-auth open item; finalized the dual-waiver tie-break and unrecognized-waiver-code assumptions as confirmed decisions; finalized Talk to Data's scope and retention; fixed a stale `/session/reset` reference left over from the agentic-flow removal. All previously open items are now resolved. | Superseded (see next entry) |
 | 2026-08-18 | Reintroduced LangGraph, but only as an orchestration layer: the registration pipeline is now 3 deterministic agents (Login, Ingestion/Eligibility, Fee) that are thin LangGraph nodes delegating to the unchanged `app/core/` functions, with zero LLM calls. Upgraded Talk to Data from a single bounded LLM call to a small LangGraph flow (Router → Retrieve → Synthesize → Guardrail) to support multi-step reviewer questions, while keeping it read-only and bounded to the 4 whitelisted lookup functions. | Superseded (see next entry) |
 | 2026-08-18 | Full correctness pass: merged a duplicated waiver-tie-break decision row, fixed stale "Eligibility/Onboarding Service" naming left over from the agent rename, formalized that reviewer lookups recompute decisions live (verified against the dataset: 41 of 350 candidates have no registration request on file, and none have more than one), added the `NO_REGISTRATION_REQUEST_ON_FILE` reason code and a `not_applicable` decision state, noted `UNKNOWN_CANDIDATE` as defensive-only, and set concrete defaults for JWT expiry (60 minutes) and Talk to Data rate limiting (20 questions/10 minutes). | Active |
+| 2026-08-18 | Established `docs/knowledge-base.md` as the mandatory validation baseline for every Speckit stage and for implementation completion. | Active |
