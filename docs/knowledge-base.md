@@ -184,13 +184,29 @@ Five requests fail both the degree/experience and retake-wait rules. All applica
 
 | Layer | Choice | Reason |
 | --- | --- | --- |
-| Orchestration | LangGraph (`StateGraph` + checkpointer) | Explicit control-flow graph, per-session persistence, and deterministic routing between agents. |
+| Language | Python | Single language across agents, API, UI, and batch job. |
+| Orchestration | LangGraph (`StateGraph` + SQLite-backed checkpointer) | Explicit control-flow graph; session/thread state survives a process restart. |
 | Agent framework | LangChain | Tool binding, structured output parsing, and the OpenAI chat model wrapper. |
 | LLM provider | OpenAI API (via `ChatOpenAI`) | Used only where natural language is genuinely needed; never used to compute money or eligibility. |
-| API layer | FastAPI | Serves the candidate UI, reviewer UI, and batch trigger; runs the same graph for all three. |
-| Persistence | Relational DB (SQLite for the exercise, Postgres-ready) | Tables mirror the dataset: `candidates`, `attempt_history`, `registration_requests`, `decisions_audit`, `sessions`. |
-| Cache | LangChain LLM cache (`SQLiteCache`, swappable for Redis) + an application-level read-through cache for candidate/history lookups | Cuts LLM cost/latency and avoids re-querying the DB for the same candidate within a session. |
+| API layer | FastAPI | The single entry point. Streamlit, the reviewer view, and the batch trigger all call FastAPI over HTTP, so every caller gets identical decisions. |
+| UI | Streamlit | Candidate registration flow and the reviewer lookup, as two views/pages of one app, calling FastAPI exclusively — no direct import of agent/service code. |
+| Persistence | SQLite, accessed via raw `sqlite3` + parameterized SQL (no ORM) | Tables mirror the dataset: `candidates`, `attempt_history`, `registration_requests`, `decisions_audit`, `sessions`/auth tables. Matches the explicit "SQL3" stack choice. |
+| Schema management | Alembic, with raw-SQL migrations (`op.execute(...)`) rather than ORM models | Gives versioned, repeatable schema changes without requiring SQLAlchemy models on top of raw `sqlite3`. |
+| Auth | JWT (stateless bearer tokens) + bcrypt-hashed passwords | Chosen over server-side sessions; no revocation/blacklist is implemented, which is an accepted tradeoff since auth is explicitly "not the focus". |
+| Cache | LangChain LLM cache (`SQLiteCache`) + an in-process read-through cache for candidate/history lookups | Cuts LLM cost/latency and avoids re-querying the DB for the same candidate within a session; kept SQLite-only to avoid adding Redis as new infrastructure. |
+| Dependency management | `requirements.txt` + a plain virtual environment | Simplest setup for the live build; no lockfile tool overhead. |
 | Logging | `structlog`/`python-json-logger` over stdlib `logging` | Structured, correlation-id-tagged application and audit logs. |
+
+### Confirmed Technical Stack Decisions
+
+| Decision | Choice | Note |
+| --- | --- | --- |
+| Database access | Raw `sqlite3` + parameterized SQL | No ORM; all queries are hand-written and parameterized to avoid SQL injection. |
+| Streamlit ↔ FastAPI | HTTP calls only | Streamlit never imports agent/service modules directly; it is purely an API client, same as the reviewer and batch callers. |
+| LangGraph persistence | SQLite-backed checkpointer | Conversational/session state for a candidate survives an API process restart. |
+| Authentication | JWT-based stateless tokens, bcrypt password hashing | Simple by design. Known tradeoff: without a server-side session table there is no true token revocation/logout; acceptable given auth is explicitly out of scope for rigor. |
+| Dependency management | `requirements.txt` + venv | No Poetry/uv; kept to the minimum needed to run the exercise. |
+| Schema management | Alembic | Applied as raw-SQL migrations against the hand-written schema, not ORM-model-driven migrations. |
 
 ### Core Design Decision: LLM Only Where It Cannot Cause Harm
 
@@ -245,7 +261,7 @@ The same graph executes for the candidate UI, the reviewer lookup (entering dire
 
 ### Session Reset
 
-Each candidate session is a LangGraph thread (`thread_id`) tied to the checkpointer. A `POST /session/{id}/reset` endpoint clears that thread's checkpoint state (or issues a new `thread_id` and marks the old one closed) and logs a `SESSION_RESET` event with the prior thread id. Resetting never deletes DB-persisted candidate/decision records — only the in-progress conversational state.
+Each candidate session is a LangGraph thread (`thread_id`) tied to the SQLite-backed checkpointer. A `POST /session/{id}/reset` FastAPI endpoint clears that thread's checkpoint state (or issues a new `thread_id` and marks the old one closed) and logs a `SESSION_RESET` event with the prior thread id. Resetting never deletes DB-persisted candidate/decision records — only the in-progress conversational state. This is independent of the JWT auth token: resetting a conversation does not require, and does not perform, a login/logout.
 
 ### Empty/Invalid Candidate Response Handling
 
@@ -255,8 +271,8 @@ Each candidate session is a LangGraph thread (`thread_id`) tied to the checkpoin
 
 ### Caching
 
-- **LLM response cache:** LangChain `set_llm_cache` (SQLite for local/dev, Redis for shared environments) avoids re-billing/re-latency for repeated identical extraction prompts.
-- **Candidate/history read cache:** an in-process or Redis read-through cache keyed by `candidate_id`, invalidated immediately on any write to `candidates` or `attempt_history`, so the Eligibility Agent never sees stale data after Agent 1 writes a new candidate.
+- **LLM response cache:** LangChain `set_llm_cache(SQLiteCache(...))` avoids re-billing/re-latency for repeated identical extraction prompts, using the same SQLite engine as the rest of the app.
+- **Candidate/history read cache:** an in-process read-through cache keyed by `candidate_id`, invalidated immediately on any write to `candidates` or `attempt_history`, so the Eligibility Agent never sees stale data after Agent 1 writes a new candidate.
 - **Decision idempotency cache:** the reviewer lookup for the same `candidate_id` reuses the most recent `decisions_audit` row instead of recomputing, unless the underlying data changed since it was written.
 
 ### Application & Audit Logging
@@ -270,7 +286,7 @@ Each candidate session is a LangGraph thread (`thread_id`) tied to the checkpoin
 
 - Confirm tie-break order for the rare dual-waiver-code requests (currently: first-listed code wins).
 - Confirm behavior for a waiver code outside `{SCHOLAR25, PARTNER100}` (currently: ignored, logged, full fee).
-- Confirm checkpointer backend for LangGraph (in-memory acceptable for the live exercise; SQLite/Redis if the process may restart mid-session).
+- Confirm whether the reviewer lookup endpoint requires JWT auth at all, or is treated as an internal/staff tool with no login (not yet specified).
 
 ## Test Coverage Priorities
 
@@ -296,3 +312,4 @@ The dataset covers prerequisite, degree/experience, retake-wait, all fee tiers, 
 | 2026-08-18 | Initial knowledge base created from the supplied requirement document and dataset analysis. | Active |
 | 2026-08-18 | Resolved waiver entitlement, single-waiver-code, 180-day retake wait, already-passed rule, onboarding scope, candidate identity, and money handling. Recomputed baseline analysis. | Active |
 | 2026-08-18 | Added the technical architecture: LangGraph orchestration with 3 agents (Login/Onboarding, Eligibility, Fee), guardrails, session reset, empty-response handling, caching, and application/audit logging. | Active |
+| 2026-08-18 | Locked the technical stack: Python, FastAPI, SQLite via raw `sqlite3`, Streamlit (HTTP client of FastAPI), LangGraph with a SQLite-backed checkpointer, JWT auth, `requirements.txt`, and Alembic for schema management. | Active |
